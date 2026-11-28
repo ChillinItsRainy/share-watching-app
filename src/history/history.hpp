@@ -51,7 +51,12 @@ void apply_dividend_adjustment(QVector<BarRec>& bars);
 
 enum class SourceChoice { M1, M5, H1, D1, None };
 // Design §6.4 source selection for an interval and lookback.
-SourceInterval choose_source(Interval iv, qint64 range_days, bool intraday_available, bool& clock_aligned, QString& notice);
+// `unavailable`: bit (1 << SourceInterval) set for each resolution EODHD has no data for on this symbol
+// (e.g. Euronext Brussels shares have no 1-minute data). The choice then falls back along
+// 1m -> 5m -> 1h -> 1d; when the chart must show coarser bars than its interval, `notice` says so.
+SourceInterval choose_source(Interval iv, qint64 range_days, bool intraday_available, bool& clock_aligned, QString& notice,
+                             int unavailable = 0);
+inline int source_bit(SourceInterval s) { return 1 << int(s); }
 qint64 default_lookback_days(Interval iv);
 
 // ---------------------------------------------------------------- conversion hook
@@ -118,6 +123,8 @@ private:
     void schedule_load(const SeriesKey& key, int priority);
     void load(const SeriesKey& key, int priority);
     BarSeriesPtr build(const SeriesKey& key, Millis from, const Instrument& in, QString* notice_out);
+    // Resolutions EODHD returned nothing for on this symbol (source_bit mask, remembered 30 days).
+    int unavailable_sources(const Instrument& in);
     void on_live_bar(const hub::LiveBar& lb);
     void publish_snapshot(const SeriesKey& key, BarSeriesPtr s, bool revised);
     void refresh_tick();

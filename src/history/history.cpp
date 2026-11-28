@@ -145,27 +145,54 @@ void apply_dividend_adjustment(QVector<BarRec>& bars) {
     }
 }
 
-SourceInterval choose_source(Interval iv, qint64 range_days, bool intraday_available, bool& clock_aligned, QString& notice) {
+namespace {
+QString resolution_words(SourceInterval s) {
+    switch (s) {
+        case SourceInterval::M1: return "1-minute";
+        case SourceInterval::M5: return "5-minute";
+        case SourceInterval::H1: return "hourly";
+        default: return "daily";
+    }
+}
+SourceInterval coarser(SourceInterval s) {
+    switch (s) {
+        case SourceInterval::M1: return SourceInterval::M5;
+        case SourceInterval::M5: return SourceInterval::H1;
+        default: return SourceInterval::D1;
+    }
+}
+}  // namespace
+
+SourceInterval choose_source(Interval iv, qint64 range_days, bool intraday_available, bool& clock_aligned, QString& notice,
+                             int unavailable) {
     clock_aligned = false;
     if (!interval_intraday(iv)) return SourceInterval::D1;
     if (!intraday_available) notice = "Intraday data is not available on this account";
+    SourceInterval s = SourceInterval::M1;
     switch (iv) {
         case Interval::M1:
         case Interval::M2:
         case Interval::M3:
-            if (range_days > 120) notice = "Not available at this resolution for this range (1-minute data is limited to 120 days per request)";
-            return SourceInterval::M1;
+            if (range_days > 120 && !(unavailable & source_bit(SourceInterval::M1)))
+                notice = "Not available at this resolution for this range (1-minute data is limited to 120 days per request)";
+            s = SourceInterval::M1;
+            break;
         case Interval::M5:
         case Interval::M10:
         case Interval::M15:
         case Interval::M30:
         case Interval::M45:
-            return range_days <= 120 ? SourceInterval::M1 : SourceInterval::M5;
+            s = range_days <= 120 ? SourceInterval::M1 : SourceInterval::M5;
+            break;
         default:
-            if (range_days <= 600) return SourceInterval::M5;
-            clock_aligned = true;
-            return SourceInterval::H1;
+            s = range_days <= 600 ? SourceInterval::M5 : SourceInterval::H1;
     }
+    // Fall back to the next coarser resolution EODHD has for this symbol, up to daily.
+    while (s != SourceInterval::D1 && (unavailable & source_bit(s))) s = coarser(s);
+    if (s == SourceInterval::H1) clock_aligned = true;
+    if (s == SourceInterval::D1 || source_minutes(s) > interval_minutes(iv))
+        notice = "EODHD has no prices at this resolution for this symbol; showing " + resolution_words(s) + " bars";
+    return s;
 }
 
 qint64 default_lookback_days(Interval iv) {
@@ -327,6 +354,13 @@ BarSeriesPtr HistoryService::build_now(const SeriesKey& key, Millis from) {
     return build(key, from, *in, &notice);
 }
 
+int HistoryService::unavailable_sources(const Instrument& in) {
+    int mask = 0;
+    for (const SourceInterval s : {SourceInterval::M1, SourceInterval::M5, SourceInterval::H1})
+        if (store_.negative_has("no" + source_name(s) + ":" + in.symbol())) mask |= source_bit(s);
+    return mask;
+}
+
 BarSeriesPtr HistoryService::build(const SeriesKey& key, Millis from, const Instrument& in, QString* notice_out) {
     auto s = std::make_shared<BarSeries>();
     s->instrument = key.instrument;
@@ -339,7 +373,8 @@ BarSeriesPtr HistoryService::build(const SeriesKey& key, Millis from, const Inst
     const qint64 range_days = std::max<qint64>(1, (now_ms() - from) / kDay);
     bool clock = false;
     QString notice;
-    const SourceInterval src = choose_source(key.interval, range_days, intraday_available_, clock, notice);
+    const SourceInterval src = choose_source(key.interval, range_days, intraday_available_, clock, notice,
+                                             interval_intraday(key.interval) ? unavailable_sources(in) : 0);
     s->source = source_name(src);
     s->clock_aligned = clock;
     // Read a little earlier than `from` so the first aggregated bucket is complete.
@@ -349,7 +384,12 @@ BarSeriesPtr HistoryService::build(const SeriesKey& key, Millis from, const Inst
     if (interval_intraday(key.interval)) {
         const auto cal = cal_.calendar(in.exchange, key.session);
         const int minutes = interval_minutes(key.interval);
-        if (src == SourceInterval::H1) {
+        if (src == SourceInterval::D1) {
+            // Fallback: no intraday prices for this symbol, so the chart shows daily bars as they are.
+        } else if (source_minutes(src) > minutes) {
+            // Fallback: coarser bars than the chart's interval, shown as they are (never split up).
+            if (src != SourceInterval::H1) bars = filter_session(bars, cal);
+        } else if (src == SourceInterval::H1) {
             bars = minutes == 60 ? bars : aggregate_intraday(bars, minutes, cal, true, zone.get());
         } else {
             bars = filter_session(bars, cal);
@@ -409,7 +449,8 @@ void HistoryService::load(const SeriesKey& key, int priority) {
     if (provider_ && provider_->available()) {
         bool clock = false;
         QString notice;
-        src = choose_source(key.interval, std::max<qint64>(1, (now - from) / kDay), intraday_available_, clock, notice);
+        src = choose_source(key.interval, std::max<qint64>(1, (now - from) / kDay), intraday_available_, clock, notice,
+                            interval_intraday(key.interval) ? unavailable_sources(in) : 0);
         // Repair: earlier versions recorded a range as fetched even when the request failed (no
         // connection), leaving coverage with no bars that was never asked for again. Coverage of more
         // than a week with not a single bar is cleared once per session so the range is fetched again.
@@ -497,9 +538,11 @@ void HistoryService::load(const SeriesKey& key, int priority) {
         return;
     }
     *pending = segments.size();
+    auto no_m1 = std::make_shared<std::atomic<bool>>(false);  // an intraday request came back empty: fall back
+    auto empty = std::make_shared<std::atomic<bool>>(true);   // every answer so far held no bars
     const Millis shown_last = initial && !initial->bars.isEmpty() ? initial->bars.back().t : 0;
     for (const auto& seg : segments) {
-        provider_->fetch(in, src, seg.from, seg.to, priority, [this, key, in, src, seg, pending, from, shown_last, priority](market::FetchResult r) {
+        provider_->fetch(in, src, seg.from, seg.to, priority, [this, key, in, src, seg, pending, from, shown_last, priority, no_m1, empty](market::FetchResult r) {
             const Millis t_now = now_ms();
             bool revised = false;
             // Only a 200 is data. A failed request (status 0 = no connection) records no coverage,
@@ -516,8 +559,17 @@ void HistoryService::load(const SeriesKey& key, int priority) {
                 if (final_end > seg.from) store_.add_coverage(in.id, src, seg.from, final_end, 0);
                 if (end > std::max(seg.from, final_end)) store_.add_coverage(in.id, src, std::max(seg.from, final_end), end, 1);
                 revised = shown_last > 0 && !r.bars.isEmpty() && r.bars.front().t < shown_last;
-                if (r.bars.isEmpty() && seg.from <= from && src == SourceInterval::D1) {
-                    // Nothing before this point: start of available history.
+                if (!r.bars.isEmpty()) *empty = false;
+                // EODHD has no data at some resolutions for some exchanges (Euronext Brussels has no
+                // 1-minute data) and answers such requests with an empty list. Several days with not one
+                // bar means that: remember it, and the chart is rebuilt from the next coarser
+                // resolution (1m -> 5m -> 1h -> 1d).
+                if (src != SourceInterval::D1 && r.bars.isEmpty() && seg.to - seg.from >= 5 * kDay) {
+                    store_.negative_put("no" + source_name(src) + ":" + in.symbol(), t_now + 30 * kDay);
+                    store_.clear_coverage(in.id, src, seg.from, seg.to);
+                    *no_m1 = true;
+                    qWarning().noquote() << "Chart" << in.symbol() << key.str() << "- EODHD has no" << resolution_words(src)
+                                         << "prices for this symbol; trying" << resolution_words(coarser(src)) << "prices";
                 }
             } else if (r.status == 404) {
                 store_.negative_put("bars:" + in.symbol(), t_now + kDay);
@@ -549,13 +601,20 @@ void HistoryService::load(const SeriesKey& key, int priority) {
                     s->start_of_history = first && first->t > f + 7 * kDay;
                 }
                 publish_snapshot(key, snap, revised);
-                bool again = false;
+                if (!*no_m1 && *empty && snap && snap->bars.isEmpty() && r.status == 200) {
+                    // EODHD answered, but with no prices for this symbol at this resolution and range.
+                    QPointer<HistoryService> self(this);
+                    const QString msg = QString("EODHD returned no %1 prices for %2 in this range").arg(source_name(src), in.symbol());
+                    qWarning().noquote() << "Chart" << in.symbol() << key.str() << "-" << msg;
+                    QMetaObject::invokeMethod(this, [self, key, msg] { if (self) Q_EMIT self->fetch_failed(key, msg); }, Qt::QueuedConnection);
+                }
+                bool again = *no_m1;  // load again from the next coarser resolution
                 {
                     std::lock_guard lock(m_);
                     auto& e = entries_[key.str()];
                     e.loading = false;
                     e.last_refresh = t_now;
-                    again = e.reload_pending;
+                    again = again || e.reload_pending;
                     e.reload_pending = false;
                 }
                 if (again) schedule_load(key, priority);

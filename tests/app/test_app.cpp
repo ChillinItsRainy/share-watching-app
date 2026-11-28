@@ -1238,6 +1238,120 @@ TEST_CASE("a failed request leaves the range unfetched, so it is asked for again
     }
 }
 
+namespace {
+// Like EODHD for a Euronext Brussels share: 5-minute and hourly bars, but no 1-minute bars at all.
+// `none` lists further resolutions it has nothing for.
+struct NoMinuteHistory final : market::IHistoryProvider {
+    QStringList asked;  // source interval of each request
+    QStringList none{"1m"};
+    QString id() const override { return "eodhd"; }
+    bool available() const override { return true; }
+    bool supports(SourceInterval) const override { return true; }
+    int max_range_days(SourceInterval) const override { return 100000; }
+    void fetch(const Instrument&, SourceInterval iv, Millis from, Millis to, int, std::function<void(market::FetchResult)> done) override {
+        asked << source_name(iv);
+        market::FetchResult r;  // 200, and an empty list for the resolutions in `none`
+        if (!none.contains(source_name(iv))) {
+            const Millis step = Millis(source_minutes(iv)) * 60000;
+            for (Millis t = std::max(from, to - 20 * 86400000LL) / step * step; t + step <= to; t += step)
+                r.bars.push_back(bar(t, 10, 11, 9, 10.5, 100, step));
+        }
+        done(std::move(r));
+    }
+    void fetch_splits(const Instrument&, std::function<void(QVector<QPair<QString, double>>)> done) override { done({}); }
+};
+}  // namespace
+
+TEST_CASE("a symbol without 1-minute data is charted from 5-minute data", "[history]") {
+    TempStores s;
+    hub::DataHub hub;
+    market::MarketCalendar cal(*s.market, SWA_TEST_TZDATA);
+    market::InstrumentMaster master(*s.market, "");
+    Instrument in;
+    in.code = "SYNTH";
+    in.exchange = "US";
+    in.currency = "USD";
+    in.id = master.ensure(in);
+    NoMinuteHistory src;
+    history::HistoryService hist(*s.market, cal, master, hub);
+    hist.set_provider(&src);
+    const SeriesKey m5{in.id, Interval::M5, SessionMode::Regular, AdjustMode::Raw, {}};
+    hist.open(m5);
+    for (int i = 0; i < 200 && (!hist.snapshot(m5) || hist.snapshot(m5)->bars.isEmpty()); ++i) spin(20);
+    REQUIRE(src.asked.size() >= 2);
+    CHECK(src.asked.front() == "1m");  // first try: 1-minute data, which comes back empty
+    CHECK(src.asked.contains("5m"));    // then the 5-minute data
+    REQUIRE(hist.snapshot(m5));
+    CHECK_FALSE(hist.snapshot(m5)->bars.isEmpty());
+    CHECK(hist.snapshot(m5)->source == "5m");
+    CHECK(s.market->negative_has("no1m:" + in.symbol()));
+    CHECK(hist.snapshot(m5)->notice.isEmpty());  // 5-minute bars are what a 5-minute chart shows
+    // Remembered: a 15-minute chart goes straight to 5-minute data, and a 1-minute chart shows
+    // the 5-minute bars as they are and says so.
+    src.asked.clear();
+    const SeriesKey m15{in.id, Interval::M15, SessionMode::Regular, AdjustMode::Raw, {}};
+    hist.open(m15);
+    for (int i = 0; i < 200 && (!hist.snapshot(m15) || hist.snapshot(m15)->bars.isEmpty()); ++i) spin(20);
+    CHECK_FALSE(src.asked.contains("1m"));
+    CHECK_FALSE(hist.snapshot(m15)->bars.isEmpty());
+    const SeriesKey m1{in.id, Interval::M1, SessionMode::Regular, AdjustMode::Raw, {}};
+    hist.open(m1);
+    for (int i = 0; i < 200 && (!hist.snapshot(m1) || hist.snapshot(m1)->bars.isEmpty()); ++i) spin(20);
+    CHECK_FALSE(src.asked.contains("1m"));
+    REQUIRE(hist.snapshot(m1));
+    CHECK(hist.snapshot(m1)->source == "5m");
+    REQUIRE_FALSE(hist.snapshot(m1)->bars.isEmpty());
+    const auto& b = hist.snapshot(m1)->bars.front();
+    CHECK(b.t_end - b.t == 5 * 60000);  // whole 5-minute bars, never split into 1-minute ones
+    CHECK(hist.snapshot(m1)->notice.contains("showing 5-minute bars"));
+}
+
+TEST_CASE("missing resolutions fall back along 1m, 5m, 1h and daily", "[history]") {
+    TempStores s;
+    hub::DataHub hub;
+    market::MarketCalendar cal(*s.market, SWA_TEST_TZDATA);
+    market::InstrumentMaster master(*s.market, "");
+    Instrument in;
+    in.code = "SYNTH";
+    in.exchange = "US";
+    in.currency = "USD";
+    in.id = master.ensure(in);
+    // The source selection itself.
+    bool clock = false;
+    QString notice;
+    using SI = SourceInterval;
+    CHECK(history::choose_source(Interval::M5, 60, true, clock, notice) == SI::M1);
+    CHECK(history::choose_source(Interval::M5, 60, true, clock, notice, history::source_bit(SI::M1)) == SI::M5);
+    CHECK(history::choose_source(Interval::M5, 60, true, clock, notice, history::source_bit(SI::M1) | history::source_bit(SI::M5)) == SI::H1);
+    CHECK(notice.contains("showing hourly bars"));
+    notice.clear();
+    CHECK(history::choose_source(Interval::H4, 365, true, clock, notice, history::source_bit(SI::M5)) == SI::H1);
+    CHECK(notice.isEmpty());  // a 4-hour chart is still built from hourly bars
+    CHECK(history::choose_source(Interval::H1, 365, true, clock, notice,
+                                 history::source_bit(SI::M1) | history::source_bit(SI::M5) | history::source_bit(SI::H1)) == SI::D1);
+    CHECK(notice.contains("showing daily bars"));
+    // End to end: only hourly data, then only daily data.
+    for (const bool hourly : {true, false}) {
+        TempStores s2;
+        market::MarketCalendar cal2(*s2.market, SWA_TEST_TZDATA);
+        market::InstrumentMaster master2(*s2.market, "");
+        Instrument in2 = in;
+        in2.id = master2.ensure(in2);
+        NoMinuteHistory src;
+        src.none = hourly ? QStringList{"1m", "5m"} : QStringList{"1m", "5m", "1h"};
+        history::HistoryService hist(*s2.market, cal2, master2, hub);
+        hist.set_provider(&src);
+        const SeriesKey m5{in2.id, Interval::M5, SessionMode::Regular, AdjustMode::Raw, {}};
+        hist.open(m5);
+        for (int i = 0; i < 300 && (!hist.snapshot(m5) || hist.snapshot(m5)->bars.isEmpty()); ++i) spin(20);
+        REQUIRE(hist.snapshot(m5));
+        CHECK(hist.snapshot(m5)->source == (hourly ? "1h" : "1d"));
+        CHECK_FALSE(hist.snapshot(m5)->bars.isEmpty());
+        CHECK(hist.snapshot(m5)->notice.contains(hourly ? "showing hourly bars" : "showing daily bars"));
+        CHECK(src.asked.mid(0, hourly ? 3 : 4) == (hourly ? QStringList{"1m", "5m", "1h"} : QStringList{"1m", "5m", "1h", "1d"}));
+    }
+}
+
 TEST_CASE("coverage with no bars at all (left by a failed request) is fetched again", "[history]") {
     TempStores s;
     hub::DataHub hub;

@@ -491,6 +491,9 @@ QVector<BarRec> parse_intraday(const QByteArray& body, SourceInterval iv, QStrin
         b.h = json_number(o["high"]);
         b.l = json_number(o["low"]);
         b.c = json_number(o["close"]);
+        // A slot in which nothing traded comes with every price null (common for thinly traded
+        // shares): there is no bar, which is not an error.
+        if (o["open"].isNull() && o["high"].isNull() && o["low"].isNull() && o["close"].isNull()) continue;
         if (!std::isfinite(ts) || !std::isfinite(b.o) || !std::isfinite(b.h) || !std::isfinite(b.l) || !std::isfinite(b.c)) {
             ++rejected;
             continue;

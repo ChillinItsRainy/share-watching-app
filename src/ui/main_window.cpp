@@ -375,6 +375,11 @@ void MainWindow::build_menus() {
                            "Data is cached only for the key holder's personal use.<br><br>"
                            "Demo mode uses synthetic data, clearly labelled, never real market prices.");
     });
+    // Where to get an EODHD account and API key.
+    auto* get_eodhd = menuBar()->addMenu("Get &EODHD");
+    get_eodhd->addAction("Open eodhd.com…", this, [] {
+        QDesktopServices::openUrl(QUrl("https://eodhd.com?via=ChillinItsRainy"));
+    });
 }
 
 void MainWindow::save_workspace_as() {
