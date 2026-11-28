@@ -1,11 +1,21 @@
 # Share Watching App
 
 An open-source (Apache-2.0) native desktop application for watching and analysing shares, ETFs,
-forex and crypto, using **EODHD** as its data source. Indicators are written in **C++** against
-the Native C++ Trading Framework (NTF), a scripting environment like other commercial scripting interfaces, and every built-in
+forex and crypto, using **EODHD** as its data source.
+
+**This was primarilly a tinkering excercise to see what can be done in a weekend with a Claude Code Pro 
+account and an "EOD-IntraDay All World" subscription.  After this weekend I'm not planning on keeping 
+up its development becuase it's burning through my Claude Code limits (up to 52% of my weekly at 9pm on
+Sat) and the EODHD subscription is too much for a tinkering exercise.
+That said, if it's useful enough for people to actually sign up to EODHD to use it, please use this
+affiliate link:
+   eodhd.com?via=ChillinItsRainy
+If I get enough credits to add more EODHD months, I'll donate another week's worth of Claude Code limits
+(and my time) to fixing any bugs or adding new features**
+
+Indicators are written in **C++** against the Native C++ Trading Framework (NTF), a scripting environment like other commercial scripting interfaces, and every built-in
 indicator is itself an editable script built by the same pipeline as yours.
 
-- Specification: `../share_watching_app_design.md` (SWA) and `../native_cpp_trading_framework_spec.md` (NTF).
 - Requirements trace: `docs/requirements-traceability.md`. Decisions: `docs/decisions/`.
 
 ## Features
