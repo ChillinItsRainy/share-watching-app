@@ -1,0 +1,679 @@
+// SPDX-License-Identifier: Apache-2.0
+#include "ui/main_window.hpp"
+
+#include <DockAreaWidget.h>
+#include <DockManager.h>
+#include <DockSplitter.h>
+#include <DockWidget.h>
+
+#include <QApplication>
+#include <QCloseEvent>
+#include <QDesktopServices>
+#include <QFileInfo>
+#include <QFile>
+#include <QFileDialog>
+#include <QInputDialog>
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QLabel>
+#include <QMenuBar>
+#include <QMessageBox>
+#include <QScrollArea>
+#include <QSplitter>
+#include <QStatusBar>
+#include <QToolBar>
+#include <QStyleFactory>
+#include <QStyleHints>
+#include <QVBoxLayout>
+
+#include "base/base.hpp"
+#include "eodhd/eodhd.hpp"
+#include "fx/fx.hpp"
+#include "market/market.hpp"
+#include "scripting/scripting.hpp"
+#include "store/stores.hpp"
+#include "ui/chart_window.hpp"
+#include "ui/dialogs.hpp"
+#include "ui/script_editor.hpp"
+
+namespace swa::ui {
+
+MainWindow::MainWindow(AppContext& ctx, QWidget* parent) : QMainWindow(parent), ctx_(ctx) {
+    setWindowTitle(QString("Share Watching App%1").arg(ctx_.demo ? " — DEMO MODE (synthetic data)" : ""));
+    resize(1600, 960);
+    ads::CDockManager::setConfigFlag(ads::CDockManager::OpaqueSplitterResize, true);
+    ads::CDockManager::setConfigFlag(ads::CDockManager::XmlCompressionEnabled, false);
+    ads::CDockManager::setConfigFlag(ads::CDockManager::FocusHighlighting, true);
+    auto* tb = addToolBar("Workspace");
+    tb->setObjectName("workspace-toolbar");
+    tb->setMovable(false);
+    tb->setToolButtonStyle(Qt::ToolButtonTextOnly);
+    auto* save_as = tb->addAction("Save as…", this, [this] { save_workspace_as(); });
+    save_as->setToolTip("Save every chart window and its layers (drawings included) as a named workspace");
+    auto* load = tb->addAction("Load…", this, [this] { load_workspace_interactive(); });
+    load->setToolTip("Restore every chart window and its layers from a saved workspace");
+    docks_ = new ads::CDockManager(this);
+    ads_sheet_ = docks_->styleSheet();  // the library's sheet; set_theme appends the tab colours
+    build_panels();
+    build_menus();
+    feed_label_ = new QLabel(this);
+    budget_label_ = new QLabel(this);
+    source_label_ = new QLabel(ctx_.demo ? "Demo data (synthetic, offline)" : "Market data: EODHD", this);
+    build_label_ = new QLabel(this);
+    statusBar()->addWidget(feed_label_);
+    statusBar()->addWidget(budget_label_);
+    statusBar()->addPermanentWidget(build_label_);
+    statusBar()->addPermanentWidget(source_label_);
+    budget_sub_ = ctx_.hub->subscribe(hub::BudgetTopic{}, this, [this](const hub::ApiBudget& b) {
+        if (b.demo) {
+            budget_label_->setText("API budget: not used in demo mode");
+            return;
+        }
+        budget_label_->setText(QString("API budget: %1 / %2 calls left%3%4")
+                                   .arg(QLocale::system().toString(b.remaining))
+                                   .arg(QLocale::system().toString(b.daily_limit + b.extra))
+                                   .arg(b.queued ? QString(", %1 queued").arg(b.queued) : QString())
+                                   .arg(b.exhausted ? "  — daily limit reached, serving from the local store" : ""));
+    }, hub::Throttle::latest(500));
+    feed_sub_ = ctx_.hub->subscribe(hub::FeedStatusTopic{0}, this, [this](const hub::FeedStatus& f) {
+        feed_label_->setText("Feed: " + f.state + (f.message.isEmpty() ? QString() : " (" + f.message + ")"));
+    });
+    plan_label_ = new QLabel(this);
+    statusBar()->addPermanentWidget(plan_label_);
+    plan_sub_ = ctx_.hub->subscribe(hub::PlanTopic{}, this, [this](const hub::PlanFeatures& f) { show_plan(f); });
+    if (ctx_.demo) feed_label_->setText("Feed: demo (synthetic live ticks)");
+    save_timer_.setSingleShot(true);
+    save_timer_.setInterval(2000);  // workspaces auto-save with a 2 s debounce (design §18)
+    connect(&save_timer_, &QTimer::timeout, this, [this] { save_workspace(); });
+    set_theme(ctx_.user->setting("theme", "dark").toString());
+}
+
+MainWindow::~MainWindow() = default;
+
+void MainWindow::show_plan(const hub::PlanFeatures& f) {
+    // Status bar: what the market-data plan allows; features it lacks are locked out elsewhere.
+    if (f.demo) {
+        plan_label_->hide();
+        return;
+    }
+    using A = hub::Availability;
+    auto word = [](A a) { return a == A::Yes ? QString("yes") : a == A::No ? QString("no") : QString("checking…"); };
+    plan_label_->setText(QString("Real-time: %1 · Intraday: %2").arg(word(f.realtime), word(f.intraday)));
+    const bool lacking = f.realtime == A::No || f.intraday == A::No || f.delayed_quotes == A::No || f.eod == A::No;
+    plan_label_->setStyleSheet(lacking ? "color: #ff9800;" : QString());
+    auto line = [&](const QString& what, A a, const QString& note) {
+        return "<b>" + what + ":</b> " + word(a).toHtmlEscaped() + (a == A::No && !note.isEmpty() ? " — " + note.toHtmlEscaped() : QString());
+    };
+    plan_label_->setToolTip("<p>EODHD plan" + (f.plan.isEmpty() ? QString() : " (" + f.plan.toHtmlEscaped() + ")") + "</p>" +
+                            line("Real-time stream", f.realtime, f.realtime_note) + "<br>" +
+                            line("Intraday prices", f.intraday, f.intraday_note) + "<br>" +
+                            line("Delayed quotes", f.delayed_quotes, f.delayed_note) + "<br>" +
+                            line("End-of-day prices", f.eod, f.eod_note) +
+                            "<p>Features the plan lacks are greyed out. Without a real-time stream, quotes are delayed and "
+                            "refreshed every " + QString::number(f.poll_seconds) + " s.</p>");
+    plan_label_->show();
+    // Say so once when a feature turns out to be missing.
+    QStringList now_missing;
+    if (f.realtime == A::No && last_plan_.realtime != A::No) now_missing << "a real-time stream (quotes are delayed)";
+    if (f.intraday == A::No && last_plan_.intraday != A::No) now_missing << "intraday prices (daily charts only)";
+    if (f.delayed_quotes == A::No && last_plan_.delayed_quotes != A::No) now_missing << "delayed quotes";
+    if (f.eod == A::No && last_plan_.eod != A::No) now_missing << "end-of-day prices";
+    if (!now_missing.isEmpty()) statusBar()->showMessage("Your EODHD plan does not include " + now_missing.join(", ") + ".", 20000);
+    last_plan_ = f;
+}
+
+void MainWindow::set_theme(const QString& theme) {
+    // Follow the app's theme, not Windows' colour scheme (otherwise the light theme's standard
+    // palette comes out dark when Windows is in dark mode).
+    QGuiApplication::styleHints()->setColorScheme(theme == "dark" ? Qt::ColorScheme::Dark : Qt::ColorScheme::Light);
+    qApp->setStyle(QStyleFactory::create("Fusion"));
+    QPalette p;
+    if (theme == "dark") {
+        p.setColor(QPalette::Window, QColor(30, 34, 45));
+        p.setColor(QPalette::WindowText, QColor(209, 212, 220));
+        p.setColor(QPalette::Base, QColor(24, 27, 36));
+        p.setColor(QPalette::AlternateBase, QColor(34, 38, 50));
+        p.setColor(QPalette::Text, QColor(209, 212, 220));
+        p.setColor(QPalette::Button, QColor(42, 46, 57));
+        p.setColor(QPalette::ButtonText, QColor(209, 212, 220));
+        p.setColor(QPalette::Highlight, QColor(41, 98, 255));
+        p.setColor(QPalette::HighlightedText, Qt::white);
+        p.setColor(QPalette::ToolTipBase, QColor(42, 46, 57));
+        p.setColor(QPalette::ToolTipText, QColor(209, 212, 220));
+        p.setColor(QPalette::PlaceholderText, QColor(120, 123, 134));
+        p.setColor(QPalette::Disabled, QPalette::Text, QColor(100, 100, 110));
+        p.setColor(QPalette::Disabled, QPalette::ButtonText, QColor(100, 100, 110));
+    } else {
+        p = qApp->style()->standardPalette();
+    }
+    qApp->setPalette(p);
+    // Dock tabs and title bars. The docking library's own sheet uses palette roles the dark palette
+    // leaves unset, which made tab labels grey on grey; these colours keep every tab readable and
+    // mark the active tab of each area (raised, with a top bar) and of the focused area (accent).
+    struct TabColours {
+        const char *bg, *text, *hover_bg, *hover_text, *active_bg, *active_bar, *active_text, *line;
+    };
+    const TabColours c = theme == "dark"
+        ? TabColours{"#1e222d", "#b2b5be", "#2a2e39", "#e0e3eb", "#363a45", "#2962ff", "#ffffff", "#2a2e39"}
+        : TabColours{"#e9ecf2", "#434651", "#dde1e8", "#131722", "#ffffff", "#2962ff", "#131722", "#d1d4dc"};
+    const QString tabs = QString(R"(
+ads--CDockAreaTitleBar { background: %1; border-bottom: 2px solid %8; }
+ads--CDockAreaWidget[focused="true"] ads--CDockAreaTitleBar { border-bottom: 2px solid #2962ff; }
+ads--CDockWidgetTab { background: %1; border-color: %8; border-style: solid; border-width: 2px 1px 0 0;
+    border-top-color: %1; padding: 0 4px; }
+ads--CDockWidgetTab QLabel { color: %2; }
+ads--CDockWidgetTab:hover { background: %3; border-top-color: %3; }
+ads--CDockWidgetTab:hover QLabel { color: %4; }
+ads--CDockWidgetTab[activeTab="true"] { background: %5; border-top-color: %6; }
+ads--CDockWidgetTab[activeTab="true"] QLabel { color: %7; font-weight: bold; }
+ads--CDockWidgetTab[focused="true"] { background: #2962ff; border-color: #2962ff; border-top-color: #82a4ff; }
+ads--CDockWidgetTab[focused="true"] QLabel { color: #ffffff; font-weight: bold; }
+ads--CDockWidget { background: palette(window); border-color: %8; }
+)")
+                             .arg(c.bg, c.text, c.hover_bg, c.hover_text, c.active_bg, c.active_bar, c.active_text, c.line);
+    docks_->setStyleSheet(ads_sheet_ + tabs);
+    const auto t = theme == "dark" ? chart::Theme::dark_theme() : chart::Theme::light_theme();
+    for (auto* w : charts_) w->set_theme(t);
+}
+
+void MainWindow::build_panels() {
+    watchlist_ = new WatchlistPanel(ctx_);
+    portfolio_ = new PortfolioPanel(ctx_);
+    triggers_ = new TriggerEventsPanel();
+    // Each panel is a dock window like a chart window: it can be moved, tabbed with other windows,
+    // floated as its own OS window and closed (View menu reopens it). No scroll area: the panels'
+    // tables scroll themselves.
+    auto make = [this](const QString& title, const QString& name, QWidget* w) {
+        auto* d = new ads::CDockWidget(title);
+        d->setObjectName(name);
+        d->setWidget(w, ads::CDockWidget::ForceNoScrollArea);
+        return d;
+    };
+    watchlist_dock_ = make("Watchlist", "watchlist-panel", watchlist_);
+    portfolio_dock_ = make("Portfolio", "portfolio-panel", portfolio_);
+    triggers_dock_ = make("Trigger events", "trigger-events-panel", triggers_);
+    for (auto* d : panel_docks())
+        connect(d, &ads::CDockWidget::closed, this, &MainWindow::schedule_save);
+    dock_panels_default(panel_docks());
+    connect(watchlist_, &WatchlistPanel::open_symbol, this, [this](const Instrument& in, bool new_window) {
+        ChartWindow* w = new_window ? new_chart_window() : active_window();
+        if (!w) w = new_chart_window();
+        if (!w) return;
+        w->set_instrument(in);
+        link_symbol(w, w->link_group(), in);
+    });
+    connect(portfolio_, &PortfolioPanel::open_symbol, this, [this](const Instrument& in, bool) {
+        ChartWindow* w = active_window();
+        if (!w) w = new_chart_window();
+        if (w) w->set_instrument(in);
+    });
+    connect(triggers_, &TriggerEventsPanel::activate, this, [this](const QString& wid, qint64 t) {
+        if (auto* w = charts_.value(wid)) {
+            w->go_to_time(t);
+            if (auto* d = chart_docks_.value(wid)) d->raise();
+        }
+    });
+}
+
+void MainWindow::dock_panels_default(const QVector<ads::CDockWidget*>& panels) {
+    // A column on the right: Watchlist, Portfolio, Trigger events from top to bottom.
+    ads::CDockAreaWidget* above = nullptr;
+    for (auto* d : panel_docks()) {
+        if (!panels.contains(d)) {
+            if (!d->isClosed() && d->dockAreaWidget()) above = d->dockAreaWidget();
+            continue;
+        }
+        above = above ? docks_->addDockWidget(ads::BottomDockWidgetArea, d, above) : docks_->addDockWidget(ads::RightDockWidgetArea, d);
+        d->toggleView(true);
+    }
+    // Default heights 3 : 4 : 1 (the trigger list is usually short).
+    QTimer::singleShot(0, this, [this] {
+        auto* area = watchlist_dock_->dockAreaWidget();
+        if (!area) return;
+        QList<int> sizes = docks_->splitterSizes(area);
+        if (sizes.size() != 3 || portfolio_dock_->dockAreaWidget() == area) return;
+        const int total = sizes[0] + sizes[1] + sizes[2];
+        docks_->setSplitterSizes(area, {total * 3 / 8, total * 4 / 8, total - total * 7 / 8});
+    });
+}
+
+void MainWindow::show_panels(bool on) {
+    for (auto* d : panel_docks()) d->toggleView(on);
+    schedule_save();
+}
+
+void MainWindow::build_menus() {
+    auto* file = menuBar()->addMenu("&File");
+    new_action_ = file->addAction("New chart window", QKeySequence::New, this, [this] {
+        if (auto* w = new_chart_window()) {
+            SymbolSearchDialog d(ctx_, this);
+            if (d.exec() == QDialog::Accepted && d.selected()) w->set_instrument(*d.selected());
+        }
+    });
+    file->addSeparator();
+    file->addAction("Save as…", QKeySequence("Ctrl+Shift+S"), this, &MainWindow::save_workspace_as);
+    file->addAction("Load…", QKeySequence::Open, this, &MainWindow::load_workspace_interactive);
+    file->addAction("Export workspace…", this, [this] {
+        const QString path = QFileDialog::getSaveFileName(this, "Export workspace", "workspace.swa.json", "Workspace (*.json)");
+        if (path.isEmpty()) return;
+        save_workspace("__export__");
+        auto ws = ctx_.user->workspace("__export__");
+        QFile f(path);
+        if (ws && f.open(QIODevice::WriteOnly | QIODevice::Truncate)) f.write(QJsonDocument(*ws).toJson());
+    });
+    file->addAction("Import workspace…", this, [this] {
+        const QString path = QFileDialog::getOpenFileName(this, "Import workspace", {}, "Workspace (*.json)");
+        if (path.isEmpty()) return;
+        QFile f(path);
+        if (!f.open(QIODevice::ReadOnly)) return;
+        const auto doc = QJsonDocument::fromJson(f.readAll());
+        if (!doc.isObject() || doc.object()["schema"].toString() != "swa_workspace_v1") {
+            QMessageBox::warning(this, "Import", "Not an SWA workspace (schema swa_workspace_v1).");
+            return;
+        }
+        ctx_.user->save_workspace("__import__", doc.object());
+        restore_workspace("__import__");
+    });
+    file->addSeparator();
+    file->addAction("Exit", QKeySequence::Quit, this, &QWidget::close);
+
+    auto* view = menuBar()->addMenu("&View");
+    auto* layouts = view->addMenu("Layout presets");
+    for (const QString p : {"1", "2 side by side", "2 stacked", "2x2", "1+2", "1+3", "2x3", "2x4"})
+        layouts->addAction(p, this, [this, p] { apply_layout_preset(p); });
+    view->addSeparator();
+    // One checkable entry per panel window (ticked while it is open), plus all of them at once.
+    for (auto* d : panel_docks()) view->addAction(d->toggleViewAction());
+    auto* all = view->addAction("Show / hide all panels", this, [this] {
+        bool any_open = false;
+        for (auto* d : panel_docks()) any_open = any_open || !d->isClosed();
+        show_panels(!any_open);
+    });
+    all->setShortcut(QKeySequence("Ctrl+Shift+P"));
+    view->addSeparator();
+    auto* theme = view->addMenu("Theme");
+    theme->addAction("Dark", this, [this] {
+        ctx_.user->set_setting("theme", "dark");
+        set_theme("dark");
+    });
+    theme->addAction("Light", this, [this] {
+        ctx_.user->set_setting("theme", "light");
+        set_theme("light");
+    });
+
+    auto* ind = menuBar()->addMenu("&Indicators");
+    ind->addAction("Add indicator to active window…", this, [this] {
+        auto* w = active_window();
+        if (!w) return;
+        IndicatorCatalogDialog d(ctx_, this);
+        if (d.exec() == QDialog::Accepted && !d.selected().isEmpty()) w->add_indicator(d.selected());
+    });
+    ind->addAction("Script editor", this, [this] {
+        script_editor();
+        editor_dock_->toggleView(true);
+        editor_dock_->raise();
+    });
+    ind->addAction("New indicator…", this, [this] {
+        NewIndicatorDialog d(this);
+        if (d.exec() != QDialog::Accepted) return;
+        QString err;
+        auto s = ctx_.scripts->create(d.name(), d.template_name(), &err);
+        if (!s) {
+            QMessageBox::warning(this, "New indicator", err);
+            return;
+        }
+        if (ctx_.rebuild_script) ctx_.rebuild_script(s->id);
+        open_script(s->id);
+    });
+    ind->addAction("Rebuild all indicators", this, [this] {
+        for (const auto& s : ctx_.scripts->scripts()) ctx_.builds->build(s, true);
+    });
+    ind->addAction("Load plugin…", this, [this] {
+        const QString path = QFileDialog::getOpenFileName(this, "Load indicator plugin", {}, "NTF plugins (*.ntfplugin.dll *.ntfplugin.so)");
+        if (path.isEmpty()) return;
+        auto t = ctx_.plugins->evaluate(path);
+        if (!t.trusted && !t.needs_confirmation) {
+            QMessageBox::warning(this, "Plugin refused", t.reason);
+            return;
+        }
+        if (t.needs_confirmation) {
+            if (!confirm_plugin_trust(this, path, t.sha256, QString())) return;
+            ctx_.plugins->approve(path, t.sha256);
+        }
+        const QString id = "external." + QFileInfo(path).baseName().section('.', 0, 0);
+        QString err;
+        if (!ctx_.plugins->load(id, path, &err)) QMessageBox::warning(this, "Plugin", err);
+        else if (auto* w = active_window()) w->add_indicator(id);
+    });
+
+    auto* tools = menuBar()->addMenu("&Tools");
+    tools->addAction("Data Browser…", this, [this] {
+        DataBrowserDialog d(ctx_, this);
+        d.exec();
+    });
+    tools->addAction("Settings…", this, [this] {
+        SettingsDialog d(ctx_, this);
+        if (d.exec() == QDialog::Accepted) set_theme(ctx_.user->setting("theme", "dark").toString());
+    });
+    tools->addAction("EODHD API key…", this, [this] {
+        if (ctx_.request_api_key) ctx_.request_api_key();
+    });
+    auto* help = menuBar()->addMenu("&Help");
+    // The diagnostic log (API keys are always masked) for reporting problems.
+    help->addAction("Open log folder", this, [] {
+        const QString dir = QFileInfo(base::log_file_path()).absolutePath();
+        qInfo().noquote() << "Opening the log folder" << dir;
+        QDesktopServices::openUrl(QUrl::fromLocalFile(dir));
+    });
+    help->addSeparator();
+    help->addAction("About", this, [this] {
+        QMessageBox::about(this, "About Share Watching App",
+                           "<b>Share Watching App</b> 0.1<br>Open-source desktop application for watching shares, ETFs, forex and crypto.<br><br>"
+                           "Licensed under the Apache License 2.0. Third-party components are listed in THIRD_PARTY_NOTICES.md "
+                           "(Qt and Qt Advanced Docking System are used under the LGPL, dynamically linked).<br><br>"
+                           "Market data: EODHD. SWA is an independent client and is not affiliated with EODHD. "
+                           "Data is cached only for the key holder's personal use.<br><br>"
+                           "Demo mode uses synthetic data, clearly labelled, never real market prices.");
+    });
+}
+
+void MainWindow::save_workspace_as() {
+    bool ok = false;
+    const QString n = QInputDialog::getText(this, "Save as", "Save every chart window and its layers (drawings included) as", QLineEdit::Normal,
+                                            last_workspace_.isEmpty() ? QString("My workspace") : last_workspace_, &ok);
+    if (!ok || n.trimmed().isEmpty() || n.startsWith("__")) return;
+    if (ctx_.user->workspace_names().contains(n.trimmed()) &&
+        QMessageBox::question(this, "Save as", "Replace the saved workspace '" + n.trimmed() + "'?") != QMessageBox::Yes)
+        return;
+    save_workspace(n.trimmed());
+    last_workspace_ = n.trimmed();
+    statusBar()->showMessage("Saved workspace '" + last_workspace_ + "'", 4000);
+}
+
+void MainWindow::load_workspace_interactive() {
+    const QStringList names = ctx_.user->workspace_names();
+    if (names.isEmpty()) {
+        QMessageBox::information(this, "Load", "No saved workspaces yet. Use Save as… first.");
+        return;
+    }
+    bool ok = false;
+    const QString n = QInputDialog::getItem(this, "Load", "Restore every chart window and its layers from", names,
+                                            std::max<int>(0, names.indexOf(last_workspace_)), false, &ok);
+    if (!ok) return;
+    if (!charts_.isEmpty() &&
+        QMessageBox::question(this, "Load", "Replace the open chart windows with the workspace '" + n + "'?\n\n"
+                                            "Save the current windows first with Save as… if you want to keep them.") != QMessageBox::Yes)
+        return;
+    restore_workspace(n);
+    last_workspace_ = n;
+    save_workspace();
+}
+
+QVector<ChartWindow*> MainWindow::chart_windows() const {
+    QVector<ChartWindow*> v;
+    for (auto* w : charts_) v << w;
+    return v;
+}
+
+ChartWindow* MainWindow::active_window() const {
+    if (active_) return active_;
+    return charts_.isEmpty() ? nullptr : *charts_.begin();
+}
+
+void MainWindow::update_new_action() {
+    const bool full = charts_.size() >= kMaxWindows;
+    new_action_->setEnabled(!full);
+    new_action_->setToolTip(full ? "At most 8 chart windows may be open" : "Open a new chart window");
+}
+
+ChartWindow* MainWindow::new_chart_window(const QString& symbol, const QString& id_in) {
+    if (charts_.size() >= kMaxWindows) {
+        statusBar()->showMessage("At most 8 chart windows may be open", 4000);
+        return nullptr;
+    }
+    QString id = id_in;
+    if (id.isEmpty()) {
+        do {
+            id = QString("chart-%1").arg(++counter_);
+        } while (charts_.contains(id));
+    }
+    auto* w = new ChartWindow(ctx_, id);
+    w->set_theme(ctx_.user->setting("theme", "dark").toString() == "dark" ? chart::Theme::dark_theme() : chart::Theme::light_theme());
+    auto* dock = new ads::CDockWidget("Chart");
+    dock->setObjectName(id);
+    // No scroll area: a narrow window shrinks its chart (the toolbar wraps) instead of scrolling,
+    // so the price axis always stays on screen.
+    dock->setWidget(w, ads::CDockWidget::ForceNoScrollArea);
+    dock->setFeature(ads::CDockWidget::DockWidgetDeleteOnClose, true);
+    charts_[id] = w;
+    chart_docks_[id] = dock;
+    ads::CDockAreaWidget* area = nullptr;
+    for (auto* d : chart_docks_)
+        if (d != dock && d->dockAreaWidget()) {
+            area = d->dockAreaWidget();
+            break;
+        }
+    if (area) docks_->addDockWidgetTabToArea(dock, area);
+    else docks_->addDockWidget(ads::LeftDockWidgetArea, dock);
+    connect(w, &ChartWindow::title_changed, dock, [dock](const QString& t) { dock->setWindowTitle(t); });
+    connect(w, &ChartWindow::focused, this, [this](ChartWindow* cw) { active_ = cw; });
+    connect(w, &ChartWindow::state_changed, this, &MainWindow::schedule_save);
+    connect(w, &ChartWindow::symbol_chosen, this, [this, w](int g, const Instrument& in) { link_symbol(w, g, in); });
+    connect(w, &ChartWindow::interval_chosen, this, [this, w](int g, Interval iv) {
+        if (g == 0 || !ctx_.user->setting("link_intervals", false).toBool()) return;
+        for (auto* o : charts_)
+            if (o != w && o->link_group() == g) o->set_interval(iv);
+    });
+    connect(w, &ChartWindow::trigger_event, this, [this](const TriggerEvent& e) { triggers_->add(e); });
+    connect(dock, &ads::CDockWidget::closed, this, [this, id] {
+        charts_.remove(id);
+        chart_docks_.remove(id);
+        if (active_ && active_->id() == id) active_ = nullptr;
+        update_new_action();
+        schedule_save();
+    });
+    connect(ctx_.plugins, &scripting::PluginManager::loaded_module, w, [w](const QString& sid, bool) { w->scripts_reloaded(sid); });
+    active_ = w;
+    update_new_action();
+    if (!symbol.isEmpty())
+        if (auto in = ctx_.master->resolve(symbol)) w->set_instrument(*in);
+    schedule_save();
+    return w;
+}
+
+void MainWindow::link_symbol(ChartWindow* from, int group, const Instrument& in) {
+    if (group == 0) return;
+    for (auto* w : charts_)
+        if (w != from && w->link_group() == group) w->set_instrument(in);
+}
+
+void MainWindow::apply_layout_preset(const QString& preset) {
+    static const QHash<QString, int> counts = {{"1", 1}, {"2 side by side", 2}, {"2 stacked", 2}, {"2x2", 4}, {"1+2", 3},
+                                               {"1+3", 4}, {"2x3", 6}, {"2x4", 8}};
+    const int n = counts.value(preset, 1);
+    QVector<ads::CDockWidget*> ds;
+    for (auto* d : chart_docks_) ds << d;
+    QStringList symbols;
+    for (auto* w : charts_)
+        if (w->instrument().valid()) symbols << w->instrument().symbol();
+    while (ds.size() < n) {
+        auto* w = new_chart_window(symbols.isEmpty() ? QString() : symbols[ds.size() % symbols.size()]);
+        if (!w) break;
+        ds << chart_docks_.value(w->id());
+    }
+    for (auto* d : ds) docks_->removeDockWidget(d);
+    QVector<ads::CDockAreaWidget*> areas;
+    auto add = [&](int i, ads::DockWidgetArea where, ads::CDockAreaWidget* rel) {
+        if (i >= ds.size()) return static_cast<ads::CDockAreaWidget*>(nullptr);
+        return docks_->addDockWidget(where, ds[i], rel);
+    };
+    ads::CDockAreaWidget* a0 = add(0, ads::LeftDockWidgetArea, nullptr);
+    if (preset == "1") {
+        for (int i = 1; i < ds.size(); ++i) docks_->addDockWidgetTabToArea(ds[i], a0);
+    } else if (preset == "2 side by side") {
+        add(1, ads::RightDockWidgetArea, a0);
+    } else if (preset == "2 stacked") {
+        add(1, ads::BottomDockWidgetArea, a0);
+    } else if (preset == "2x2") {
+        auto* a1 = add(1, ads::RightDockWidgetArea, a0);
+        add(2, ads::BottomDockWidgetArea, a0);
+        add(3, ads::BottomDockWidgetArea, a1);
+    } else if (preset == "1+2") {
+        auto* a1 = add(1, ads::RightDockWidgetArea, a0);
+        add(2, ads::BottomDockWidgetArea, a1);
+    } else if (preset == "1+3") {
+        auto* a1 = add(1, ads::RightDockWidgetArea, a0);
+        auto* a2 = add(2, ads::BottomDockWidgetArea, a1);
+        add(3, ads::BottomDockWidgetArea, a2);
+    } else if (preset == "2x3") {
+        auto* a1 = add(1, ads::RightDockWidgetArea, a0);
+        auto* a2 = add(2, ads::RightDockWidgetArea, a1);
+        add(3, ads::BottomDockWidgetArea, a0);
+        add(4, ads::BottomDockWidgetArea, a1);
+        add(5, ads::BottomDockWidgetArea, a2);
+    } else if (preset == "2x4") {
+        auto* a1 = add(1, ads::RightDockWidgetArea, a0);
+        auto* a2 = add(2, ads::RightDockWidgetArea, a1);
+        auto* a3 = add(3, ads::RightDockWidgetArea, a2);
+        add(4, ads::BottomDockWidgetArea, a0);
+        add(5, ads::BottomDockWidgetArea, a1);
+        add(6, ads::BottomDockWidgetArea, a2);
+        add(7, ads::BottomDockWidgetArea, a3);
+    }
+    for (int i = n; i < ds.size(); ++i) docks_->addDockWidgetTabToArea(ds[i], a0);
+    // Every window in the preset gets the same size; done once the docks have their geometry.
+    QTimer::singleShot(0, this, [this] { equalise_chart_splitters(); });
+    schedule_save();
+}
+
+void MainWindow::equalise_chart_splitters() {
+    // A splitter child counts as a chart cell when every dock widget inside it is a chart window.
+    // Chart cells in one splitter share the space they occupy equally; other docks (panel windows,
+    // script editor) keep their size. Nested splitters are handled outer first, so a 2x2 grid
+    // gets equal columns and then equal rows in each column.
+    auto chart_only = [this](QWidget* w) {
+        const auto areas = w->findChildren<ads::CDockAreaWidget*>() << qobject_cast<ads::CDockAreaWidget*>(w);
+        bool any = false;
+        for (auto* a : areas) {
+            if (!a) continue;
+            for (auto* d : a->dockWidgets()) {
+                if (!chart_docks_.contains(d->objectName()) || chart_docks_.value(d->objectName()) != d) return false;
+                any = true;
+            }
+        }
+        return any;
+    };
+    QList<ads::CDockSplitter*> splitters = docks_->findChildren<ads::CDockSplitter*>();
+    // Outer splitters first (parents before children).
+    std::stable_sort(splitters.begin(), splitters.end(), [](QWidget* a, QWidget* b) {
+        auto depth = [](QWidget* w) {
+            int d = 0;
+            for (; w; w = w->parentWidget()) ++d;
+            return d;
+        };
+        return depth(a) < depth(b);
+    });
+    for (auto* s : splitters) {
+        QList<int> sizes = s->sizes();
+        int total = 0, cells = 0;
+        for (int i = 0; i < s->count(); ++i)
+            if (s->widget(i)->isVisible() && chart_only(s->widget(i))) {
+                total += sizes[i];
+                ++cells;
+            }
+        if (cells < 2) continue;
+        int k = 0;
+        for (int i = 0; i < s->count(); ++i)
+            if (s->widget(i)->isVisible() && chart_only(s->widget(i))) {
+                sizes[i] = total / cells + (k < total % cells ? 1 : 0);
+                ++k;
+            }
+        s->setSizes(sizes);
+    }
+}
+
+ScriptEditor* MainWindow::script_editor() {
+    if (!editor_) {
+        editor_ = new ScriptEditor(ctx_);
+        editor_dock_ = new ads::CDockWidget("Script editor");
+        editor_dock_->setObjectName("script-editor");
+        editor_dock_->setWidget(editor_);
+        docks_->addDockWidget(ads::BottomDockWidgetArea, editor_dock_);
+        connect(ctx_.builds, &scripting::BuildService::finished, editor_, &ScriptEditor::build_finished);
+        connect(ctx_.builds, &scripting::BuildService::output, editor_, &ScriptEditor::build_output);
+    }
+    return editor_;
+}
+
+void MainWindow::open_script(const QString& script_id) {
+    script_editor()->open_script(script_id);
+    editor_dock_->toggleView(true);
+    editor_dock_->raise();
+}
+
+void MainWindow::set_build_status(const QString& s) { build_label_->setText(s); }
+
+void MainWindow::schedule_save() {
+    if (!restoring_) save_timer_.start();
+}
+
+void MainWindow::save_workspace(const QString& name) {
+    QJsonArray windows;
+    for (auto* w : charts_) windows.append(w->state());
+    QJsonObject ws{{"schema", "swa_workspace_v1"},
+                   {"version", 1},
+                   {"ads", QString::fromLatin1(docks_->saveState().toBase64())},
+                   {"windows", windows},
+                   {"active", active_ ? active_->id() : QString()},
+                   {"watchlist", watchlist_->state()},
+                   {"geometry", QString::fromLatin1(saveGeometry().toBase64())}};
+    // Workspaces never contain market data (design §3.4).
+    ctx_.user->save_workspace(name, ws);
+}
+
+void MainWindow::restore_workspace(const QString& name) {
+    auto ws = ctx_.user->workspace(name);
+    restoring_ = true;
+    for (auto* d : QList<ads::CDockWidget*>(chart_docks_.values())) d->closeDockWidget();
+    charts_.clear();
+    chart_docks_.clear();
+    if (!ws || ws->value("windows").toArray().isEmpty()) {
+        // First run: one chart window with a sensible default.
+        auto* w = new_chart_window(ctx_.demo ? "DEMO1.US" : "AAPL.US");
+        if (w && !w->instrument().valid() && ctx_.demo) w->set_instrument(*ctx_.master->resolve("DEMO1.US"));
+        restoring_ = false;
+        return;
+    }
+    for (const auto& v : ws->value("windows").toArray()) {
+        const auto o = v.toObject();
+        if (auto* w = new_chart_window({}, o["id"].toString())) w->restore(o);
+    }
+    const QByteArray ads_state = QByteArray::fromBase64(ws->value("ads").toString().toLatin1());
+    // The dock layout places and opens or closes each panel window. A layout saved before the
+    // panels were separate windows (one "Side panel") does not mention them, and the docking
+    // library would unassign windows it does not find (losing their tabs). Take those out of the
+    // dock manager while the layout is restored, then put them back in their default places.
+    QVector<ads::CDockWidget*> unplaced;
+    for (auto* d : panel_docks())
+        if (!ads_state.isEmpty() && !ads_state.contains(d->objectName().toLatin1())) {
+            unplaced << d;
+            docks_->removeDockWidget(d);
+        }
+    if (!ads_state.isEmpty()) docks_->restoreState(ads_state);
+    restoreGeometry(QByteArray::fromBase64(ws->value("geometry").toString().toLatin1()));
+    if (!unplaced.isEmpty()) {
+        dock_panels_default(unplaced);
+        if (!ws->value("side_panel").toBool(true))  // the old side panel was hidden
+            for (auto* d : unplaced) d->toggleView(false);
+    }
+    watchlist_->restore(ws->value("watchlist").toObject());
+    if (auto* w = charts_.value(ws->value("active").toString())) active_ = w;
+    restoring_ = false;
+}
+
+void MainWindow::closeEvent(QCloseEvent* e) {
+    save_workspace();
+    QMainWindow::closeEvent(e);
+}
+
+}  // namespace swa::ui

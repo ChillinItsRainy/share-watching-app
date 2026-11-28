@@ -1,0 +1,8 @@
+{
+  "id": "swa.vwap",
+  "version": 1,
+  "name": "VWAP",
+  "profile": "indicator",
+  "builtin": true,
+  "target": "swa_vwap"
+}

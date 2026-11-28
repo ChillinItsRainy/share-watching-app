@@ -1,0 +1,1940 @@
+// SPDX-License-Identifier: Apache-2.0
+#include "ui/chart_window.hpp"
+
+#include <QApplication>
+#include <QCheckBox>
+#include <QComboBox>
+#include <QDateTimeEdit>
+#include <QDialog>
+#include <QDialogButtonBox>
+#include <QEvent>
+#include <QFormLayout>
+#include <QHBoxLayout>
+#include <QHeaderView>
+#include <QInputDialog>
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QLabel>
+#include <QLineEdit>
+#include <QMenu>
+#include <QMessageBox>
+#include <QPainter>
+#include <QPainterPath>
+#include <QShortcut>
+#include <QSlider>
+#include <QSplitter>
+#include <QStandardItemModel>
+#include <QToolButton>
+#include <QTreeWidget>
+#include <QVBoxLayout>
+
+#include <cmath>
+
+#include "eodhd/eodhd.hpp"
+#include "fx/fx.hpp"
+#include "history/history.hpp"
+#include "indicators/indicators.hpp"
+#include "market/market.hpp"
+#include "scripting/scripting.hpp"
+#include "store/stores.hpp"
+#include "ui/dialogs.hpp"
+
+namespace swa::ui {
+
+namespace {
+const QColor kLinkColours[] = {QColor(128, 128, 128), QColor(239, 83, 80), QColor(38, 166, 154), QColor(41, 98, 255), QColor(255, 235, 59)};
+const char* kLinkNames[] = {"No link", "Red", "Green", "Blue", "Yellow"};
+
+QToolButton* tbtn(const QString& text, const QString& tip, QWidget* parent, bool checkable = false) {
+    auto* b = new QToolButton(parent);
+    b->setText(text);
+    b->setToolTip(tip);
+    b->setCheckable(checkable);
+    b->setAutoRaise(true);
+    return b;
+}
+
+// Lays its widgets out left to right and wraps onto further rows when the window is narrow, so a
+// chart window never needs a scroll bar (which could hide the price axis) to fit its toolbar.
+class FlowLayout : public QLayout {
+public:
+    FlowLayout(QWidget* parent, int spacing) : QLayout(parent), gap_(spacing) {}
+    ~FlowLayout() override {
+        while (QLayoutItem* i = takeAt(0)) delete i;
+    }
+    void addItem(QLayoutItem* i) override { items_.push_back(i); }
+    int count() const override { return int(items_.size()); }
+    QLayoutItem* itemAt(int i) const override { return items_.value(i); }
+    QLayoutItem* takeAt(int i) override { return i >= 0 && i < items_.size() ? items_.takeAt(i) : nullptr; }
+    Qt::Orientations expandingDirections() const override { return {}; }
+    bool hasHeightForWidth() const override { return true; }
+    int heightForWidth(int w) const override { return arrange(QRect(0, 0, w, 0), false); }
+    void setGeometry(const QRect& r) override {
+        QLayout::setGeometry(r);
+        arrange(r, true);
+    }
+    QSize sizeHint() const override {  // everything on one row
+        int w = 0, h = 0;
+        for (auto* i : items_) {
+            if (i->isEmpty()) continue;
+            w += i->sizeHint().width() + gap_;
+            h = std::max(h, i->sizeHint().height());
+        }
+        const QMargins m = contentsMargins();
+        return {w + m.left() + m.right(), h + m.top() + m.bottom()};
+    }
+    QSize minimumSize() const override {  // the widest single widget
+        QSize s;
+        for (auto* i : items_)
+            if (!i->isEmpty()) s = s.expandedTo(i->minimumSize());
+        const QMargins m = contentsMargins();
+        return s + QSize(m.left() + m.right(), m.top() + m.bottom());
+    }
+
+private:
+    int arrange(const QRect& r, bool apply) const {
+        const QMargins m = contentsMargins();
+        const QRect a = r.adjusted(m.left(), m.top(), -m.right(), -m.bottom());
+        int y = a.y();
+        QVector<QPair<QLayoutItem*, QSize>> row;
+        int row_w = 0, row_h = 0;
+        auto flush = [&] {
+            int x = a.x();
+            for (const auto& [item, s] : row) {
+                if (apply) item->setGeometry(QRect(QPoint(x, y + (row_h - s.height()) / 2), s));
+                x += s.width() + gap_;
+            }
+            if (!row.isEmpty()) y += row_h + gap_;
+            row.clear();
+            row_w = row_h = 0;
+        };
+        for (auto* i : items_) {
+            if (i->isEmpty()) continue;
+            QSize s = i->sizeHint();
+            s.setWidth(std::min(s.width(), std::max(1, a.width())));
+            if (!row.isEmpty() && row_w + s.width() > a.width()) flush();
+            row.push_back({i, s});
+            row_w += s.width() + gap_;
+            row_h = std::max(row_h, s.height());
+        }
+        flush();
+        return y - gap_ - r.y() + m.bottom();
+    }
+
+    QList<QLayoutItem*> items_;
+    int gap_;
+};
+}  // namespace
+
+QStringList layer_icon_ids() {
+    return {"chart", "volume", "moving_average", "vwap", "volatility", "momentum", "levels", "volume_profile", "trigger", "drawings", "other"};
+}
+
+QIcon layer_icon(const QString& id, const QColor& c) {
+    QPixmap pm(18, 18);
+    pm.fill(Qt::transparent);
+    QPainter p(&pm);
+    p.setRenderHint(QPainter::Antialiasing);
+    p.setPen(QPen(c, 1.6));
+    p.setBrush(Qt::NoBrush);
+    if (id == "chart") {
+        p.setBrush(c);
+        p.drawRect(4, 6, 3, 7);
+        p.drawRect(11, 3, 3, 9);
+        p.drawLine(5, 3, 5, 15);
+        p.drawLine(12, 1, 12, 15);
+    } else if (id == "volume") {
+        p.setBrush(c);
+        p.drawRect(2, 10, 3, 6);
+        p.drawRect(7, 6, 3, 10);
+        p.drawRect(12, 8, 3, 8);
+    } else if (id == "moving_average" || id == "vwap") {
+        QPainterPath path;
+        path.moveTo(1, 14);
+        path.cubicTo(6, 2, 11, 16, 17, 4);
+        p.drawPath(path);
+        if (id == "vwap") p.drawText(QRect(0, 0, 18, 18), Qt::AlignBottom | Qt::AlignRight, "v");
+    } else if (id == "volatility") {
+        p.drawPolyline(QPolygonF{QPointF(1, 9), QPointF(4, 3), QPointF(7, 15), QPointF(10, 4), QPointF(13, 14), QPointF(17, 8)});
+    } else if (id == "momentum") {
+        p.drawLine(1, 9, 17, 9);
+        p.drawPolyline(QPolygonF{QPointF(1, 14), QPointF(6, 4), QPointF(11, 12), QPointF(17, 2)});
+    } else if (id == "levels") {
+        p.drawLine(1, 5, 17, 5);
+        p.drawLine(1, 12, 17, 12);
+    } else if (id == "volume_profile") {
+        p.setBrush(c);
+        p.drawRect(1, 2, 10, 3);
+        p.drawRect(1, 7, 15, 3);
+        p.drawRect(1, 12, 7, 3);
+    } else if (id == "trigger") {
+        p.setBrush(c);
+        p.drawPolygon(QPolygonF{QPointF(9, 2), QPointF(2, 15), QPointF(16, 15)});
+    } else if (id == "drawings") {
+        p.drawLine(2, 16, 16, 2);
+        p.drawEllipse(QPointF(2, 16), 1.5, 1.5);
+        p.drawEllipse(QPointF(16, 2), 1.5, 1.5);
+    } else {
+        p.drawEllipse(3, 3, 12, 12);
+    }
+    return QIcon(pm);
+}
+
+namespace {
+// Calls `f` when the row widget (or a label in it) is clicked, so a click anywhere on a row selects it.
+class ClickFilter : public QObject {
+public:
+    ClickFilter(QObject* parent, std::function<void()> f) : QObject(parent), f_(std::move(f)) {}
+
+protected:
+    bool eventFilter(QObject*, QEvent* e) override {
+        if (e->type() == QEvent::MouseButtonPress) f_();
+        return false;
+    }
+
+private:
+    std::function<void()> f_;
+};
+
+void on_click(QWidget* row, std::function<void()> f) {
+    auto* filter = new ClickFilter(row, std::move(f));
+    row->installEventFilter(filter);
+    for (auto* l : row->findChildren<QLabel*>()) l->installEventFilter(filter);
+}
+
+QString kind_title(chart::LayerKind k) {
+    switch (k) {
+        case chart::LayerKind::Indicator: return "Indicators";
+        case chart::LayerKind::Trigger: return "Triggers";
+        case chart::LayerKind::Drawings: return "Drawings";
+        case chart::LayerKind::Volume: return "Volume";
+        case chart::LayerKind::Chart: return "Chart";
+    }
+    return "Layer";
+}
+
+QString kind_icon(chart::LayerKind k) {
+    switch (k) {
+        case chart::LayerKind::Indicator: return "moving_average";
+        case chart::LayerKind::Trigger: return "trigger";
+        case chart::LayerKind::Drawings: return "drawings";
+        case chart::LayerKind::Volume: return "volume";
+        case chart::LayerKind::Chart: return "chart";
+    }
+    return "other";
+}
+
+bool holds_items(chart::LayerKind k) { return k == chart::LayerKind::Indicator || k == chart::LayerKind::Trigger; }
+bool is_container(chart::LayerKind k) { return holds_items(k) || k == chart::LayerKind::Drawings; }
+
+QString drawing_label(const chart::Drawing& d) {
+    QString s = chart::draw_tool_name(d.tool);
+    if (!d.text.isEmpty()) s += ": " + d.text.left(24);
+    return s;
+}
+}  // namespace
+
+// ================================================================ layer manager
+LayerManager::LayerManager(ChartWindow* w, QWidget* parent) : QWidget(parent), w_(w) {
+    auto* v = new QVBoxLayout(this);
+    v->setContentsMargins(2, 2, 2, 2);
+    auto* title = new QLabel("<b>Layers</b>", this);
+    v->addWidget(title);
+    auto* bar = new QHBoxLayout();
+    auto* add_layer = tbtn("+ Layer", "Add an indicator, trigger or drawings layer", this);
+    auto* lmenu = new QMenu(add_layer);
+    lmenu->addAction(layer_icon("moving_average"), "Indicator layer…", [w] { w->add_layer_interactive(chart::LayerKind::Indicator); });
+    lmenu->addAction(layer_icon("trigger"), "Trigger layer…", [w] { w->add_layer_interactive(chart::LayerKind::Trigger); });
+    lmenu->addAction(layer_icon("drawings"), "Drawings layer…", [w] { w->add_layer_interactive(chart::LayerKind::Drawings); });
+    add_layer->setMenu(lmenu);
+    add_layer->setPopupMode(QToolButton::InstantPopup);
+    auto* add_ind = tbtn("+ Indicator", "Add an indicator to the selected indicator layer", this);
+    auto* add_fill = tbtn("+ Fill", "Fill between two lines in the selected indicator layer (a centre and an outlier line)", this);
+    auto* add_trg = tbtn("+ Trigger", "Add a trigger to the selected trigger layer", this);
+    save_ = tbtn("Save", "Save this window's chart settings and layers as the setup for this symbol", this);
+    auto* smenu = new QMenu(save_);
+    smenu->addAction("Save as default", [w] { w->save_default_setup(); });
+    smenu->addAction("Load default", [w] { w->load_default_setup(); });
+    save_->setMenu(smenu);
+    save_->setPopupMode(QToolButton::MenuButtonPopup);
+    bar->addWidget(add_layer);
+    bar->addWidget(add_ind);
+    bar->addWidget(add_fill);
+    bar->addWidget(add_trg);
+    bar->addStretch();
+    bar->addWidget(save_);
+    v->addLayout(bar);
+    tree_ = new QTreeWidget(this);
+    tree_->setHeaderHidden(true);
+    tree_->setColumnCount(1);
+    tree_->setIndentation(14);
+    v->addWidget(tree_, 1);
+    auto* hint = new QLabel("Click a layer to make it the target for new indicators, triggers or drawings.", this);
+    hint->setWordWrap(true);
+    hint->setStyleSheet("color: #888; font-size: 11px;");
+    v->addWidget(hint);
+    connect(add_ind, &QToolButton::clicked, this, [this] {
+        IndicatorCatalogDialog d(w_->ctx(), this);
+        if (d.exec() == QDialog::Accepted && !d.selected().isEmpty()) w_->add_indicator(d.selected());
+    });
+    connect(add_fill, &QToolButton::clicked, this, [this] { w_->add_fill(); });
+    connect(add_trg, &QToolButton::clicked, this, [this] { w_->add_trigger(); });
+    connect(save_, &QToolButton::clicked, this, [this] { w_->save_symbol_setup(); });
+    setMinimumWidth(320);
+}
+
+void LayerManager::set_dirty(bool dirty) {
+    save_->setText(dirty ? "Save •" : "Save");
+    save_->setToolTip(dirty ? "Unsaved changes. Save this window's chart settings and layers as the setup for this symbol"
+                            : "Save this window's chart settings and layers as the setup for this symbol");
+}
+
+QMenu* LayerManager::move_menu(QWidget* parent, chart::LayerKind kind, const QString& from_layer, const std::function<void(QString)>& to) {
+    auto* m = new QMenu("Move to layer", parent);
+    for (const auto& l : w_->layers())
+        if (l.kind == kind && l.id != from_layer) m->addAction(layer_icon(l.icon.isEmpty() ? kind_icon(kind) : l.icon), l.name, [to, id = l.id] { to(id); });
+    if (!m->isEmpty()) m->addSeparator();
+    m->addAction("New layer…", [to] { to(QString()); });
+    return m;
+}
+
+QWidget* LayerManager::layer_row(const chart::LayerState& l) {
+    auto* row = new QWidget();
+    auto* h = new QHBoxLayout(row);
+    h->setContentsMargins(0, 0, 0, 0);
+    h->setSpacing(2);
+    auto* eye = new QCheckBox(row);
+    eye->setChecked(l.visible);
+    eye->setToolTip("Display / hide the layer and everything on it");
+    auto* icon = new QToolButton(row);
+    icon->setIcon(layer_icon(l.icon.isEmpty() ? kind_icon(l.kind) : l.icon));
+    icon->setAutoRaise(true);
+    icon->setToolTip("Choose icon");
+    auto* imenu = new QMenu(icon);
+    for (const auto& id : layer_icon_ids())
+        imenu->addAction(layer_icon(id), id, [this, lid = l.id, id] {
+            w_->change([this, lid, id] {
+                if (auto* x = w_->layer(lid)) x->icon = id;
+            });
+        });
+    icon->setMenu(imenu);
+    icon->setPopupMode(QToolButton::InstantPopup);
+    const bool active = is_container(l.kind) && w_->active_layer(l.kind) == l.id;
+    int count = l.items.size();
+    if (l.kind == chart::LayerKind::Drawings) {
+        count = 0;
+        for (const auto& d : w_->drawings()) count += d.layer == l.id;
+    }
+    auto* name = new QLabel((active ? "▸ " : "") + l.name.toHtmlEscaped() + (is_container(l.kind) ? QString(" <span style='color:#888'>(%1)</span>").arg(count) : QString()), row);
+    name->setTextFormat(Qt::RichText);
+    if (active) {
+        QFont f = name->font();
+        f.setBold(true);
+        name->setFont(f);
+    }
+    name->setToolTip(is_container(l.kind) ? QString("%1 layer%2").arg(kind_title(l.kind), active ? QString(" — new %1 go here").arg(kind_title(l.kind).toLower()) : QString(" — click to make new %1 go here").arg(kind_title(l.kind).toLower()))
+                                          : kind_title(l.kind) + " layer");
+    auto* opacity = new QSlider(Qt::Horizontal, row);
+    opacity->setRange(0, 100);
+    opacity->setValue(int(std::round(l.opacity * 100)));
+    opacity->setMaximumWidth(56);
+    opacity->setToolTip("Opacity");
+    auto* lock = new QToolButton(row);
+    lock->setText(l.locked ? "\U0001F512" : "\U0001F513");
+    lock->setCheckable(true);
+    lock->setChecked(l.locked);
+    lock->setAutoRaise(true);
+    lock->setToolTip("Lock (drawings on a locked layer cannot be moved or edited)");
+    h->addWidget(eye);
+    h->addWidget(icon);
+    h->addWidget(name, 1);
+    h->addWidget(opacity);
+    h->addWidget(lock);
+    auto* more = new QToolButton(row);
+    more->setText("⋮");
+    more->setAutoRaise(true);
+    more->setPopupMode(QToolButton::InstantPopup);
+    more->setStyleSheet("QToolButton::menu-indicator { image: none; }");
+    auto* m = new QMenu(more);
+    if (l.kind == chart::LayerKind::Indicator)
+        m->addAction("Add indicator here…", [this, id = l.id] {
+            IndicatorCatalogDialog d(w_->ctx(), this);
+            if (d.exec() == QDialog::Accepted && !d.selected().isEmpty()) w_->add_indicator(d.selected(), {}, id);
+        });
+    if (l.kind == chart::LayerKind::Indicator) m->addAction("Add fill here…", [this, id = l.id] { w_->add_fill(id); });
+    if (l.kind == chart::LayerKind::Trigger) m->addAction("Add trigger here…", [this, id = l.id] { w_->add_trigger(id); });
+    if (l.kind == chart::LayerKind::Volume) m->addAction("Settings…", [this] { w_->edit_volume_settings(); });
+    m->addAction("Rename…", [this, id = l.id, n = l.name] {
+        bool ok = false;
+        const QString nn = QInputDialog::getText(this, "Rename layer", "Name", QLineEdit::Normal, n, &ok);
+        if (!ok || nn.isEmpty()) return;
+        w_->change([this, id, nn] {
+            if (auto* x = w_->layer(id)) x->name = nn;
+        });
+    });
+    m->addAction("Move up", [this, id = l.id] { w_->move_layer(id, +1); });
+    m->addAction("Move down", [this, id = l.id] { w_->move_layer(id, -1); });
+    if (l.kind != chart::LayerKind::Chart && l.kind != chart::LayerKind::Volume) {
+        m->addAction("Duplicate", [this, id = l.id] { w_->duplicate_layer(id); });
+        m->addSeparator();
+        m->addAction("Delete", [this, id = l.id] { w_->remove_layer(id); });
+    }
+    more->setMenu(m);
+    h->addWidget(more);
+    connect(eye, &QCheckBox::toggled, this, [this, id = l.id](bool on) {
+        w_->change([this, id, on] {
+            if (auto* x = w_->layer(id)) x->visible = on;
+        });
+    });
+    connect(opacity, &QSlider::sliderPressed, this, [this] { w_->push_undo(); });
+    connect(opacity, &QSlider::valueChanged, this, [this, id = l.id](int v) {
+        w_->change_live([this, id, v] {
+            if (auto* x = w_->layer(id)) x->opacity = v / 100.0;
+        });
+    });
+    connect(lock, &QToolButton::toggled, this, [this, id = l.id](bool on) {
+        w_->change([this, id, on] {
+            if (auto* x = w_->layer(id)) x->locked = on;
+        });
+    });
+    if (is_container(l.kind)) on_click(row, [this, id = l.id] { QTimer::singleShot(0, w_, [w = w_, id] { w->set_active_layer(id); }); });
+    return row;
+}
+
+QWidget* LayerManager::item_row(const chart::LayerState& l, const chart::LayerItem& it) {
+    auto* row = new QWidget();
+    auto* h = new QHBoxLayout(row);
+    h->setContentsMargins(0, 0, 0, 0);
+    h->setSpacing(2);
+    auto* eye = new QCheckBox(row);
+    eye->setChecked(it.visible);
+    eye->setToolTip("Display / hide");
+    auto* icon = new QLabel(row);
+    icon->setPixmap(layer_icon(it.icon.isEmpty() ? kind_icon(l.kind) : it.icon).pixmap(16, 16));
+    const bool fill = it.is_fill();
+    const QString summary = l.kind == chart::LayerKind::Indicator ? w_->input_summary(it) : QString();
+    auto* name = new QLabel(it.name.toHtmlEscaped() + (summary.isEmpty() ? QString() : " " + summary.toHtmlEscaped()) +
+                                (it.pane != 0 && !fill ? QString("  <span style='color:#888'>· own pane</span>") : QString()),
+                            row);
+    name->setTextFormat(Qt::RichText);
+    name->setToolTip(fill ? "Fill between a centre and an outlier line: one colour where the outlier is above, another below"
+                     : l.kind == chart::LayerKind::Indicator
+                         ? "Indicator — " + it.script + "\nInputs are changed in Settings (⚙) without rebuilding the script"
+                         : "Trigger");
+    h->addWidget(eye);
+    h->addWidget(icon);
+    h->addWidget(name, 1);
+    const bool ind = l.kind == chart::LayerKind::Indicator && !fill;
+    if (ind) {
+        auto* es = new QToolButton(row);
+        es->setText("</>");
+        es->setAutoRaise(true);
+        es->setToolTip("Edit the C++ script implementing this indicator");
+        connect(es, &QToolButton::clicked, this, [this, id = it.id] { w_->edit_item_script(id); });
+        h->addWidget(es);
+    }
+    auto* gear = new QToolButton(row);
+    gear->setText("⚙");
+    gear->setAutoRaise(true);
+    gear->setToolTip(fill ? "Fill settings: lines and colours" : ind ? "Settings: inputs, style, visibility" : "Edit the trigger rule");
+    connect(gear, &QToolButton::clicked, this, [this, id = it.id] { w_->edit_item_settings(id); });
+    h->addWidget(gear);
+    auto* more = new QToolButton(row);
+    more->setText("⋮");
+    more->setAutoRaise(true);
+    more->setPopupMode(QToolButton::InstantPopup);
+    more->setStyleSheet("QToolButton::menu-indicator { image: none; }");
+    auto* m = new QMenu(more);
+    m->addAction("Settings…", [this, id = it.id] { w_->edit_item_settings(id); });
+    m->addAction("Rename…", [this, id = it.id, n = it.name] {
+        bool ok = false;
+        const QString nn = QInputDialog::getText(this, "Rename", "Name", QLineEdit::Normal, n, &ok);
+        if (!ok || nn.isEmpty()) return;
+        w_->change([this, id, nn] {
+            if (auto* i = w_->item(id)) i->name = nn;
+        });
+    });
+    m->addMenu(move_menu(m, l.kind, l.id, [this, id = it.id](const QString& to) { w_->move_item_to_layer(id, to); }));
+    if (ind) {
+        if (it.pane == 0) m->addAction("Move to its own pane", [this, id = it.id] { w_->move_item_to_pane(id, true); });
+        else m->addAction("Move to main pane", [this, id = it.id] { w_->move_item_to_pane(id, false); });
+    }
+    m->addAction("Duplicate", [this, id = it.id] { w_->duplicate_item(id); });
+    m->addSeparator();
+    m->addAction("Delete", [this, id = it.id] { w_->remove_item(id); });
+    more->setMenu(m);
+    h->addWidget(more);
+    connect(eye, &QCheckBox::toggled, this, [this, id = it.id](bool on) {
+        w_->change([this, id, on] {
+            if (auto* i = w_->item(id)) i->visible = on;
+        });
+    });
+    return row;
+}
+
+QWidget* LayerManager::drawing_row(const chart::LayerState& l, const chart::Drawing& d) {
+    auto* row = new QWidget();
+    auto* h = new QHBoxLayout(row);
+    h->setContentsMargins(0, 0, 0, 0);
+    h->setSpacing(4);
+    auto* swatch = new QLabel(row);
+    QPixmap pm(12, 12);
+    pm.fill(d.color);
+    swatch->setPixmap(pm);
+    auto* name = new QLabel(drawing_label(d) + (d.locked ? "  \U0001F512" : ""), row);
+    name->setToolTip("Click to select it on the chart; double-click the drawing on the chart to edit it");
+    h->addSpacing(18);
+    h->addWidget(swatch);
+    h->addWidget(name, 1);
+    auto* more = new QToolButton(row);
+    more->setText("⋮");
+    more->setAutoRaise(true);
+    more->setPopupMode(QToolButton::InstantPopup);
+    more->setStyleSheet("QToolButton::menu-indicator { image: none; }");
+    auto* m = new QMenu(more);
+    m->addAction("Edit…", [this, uid = d.uid] { w_->edit_drawing(uid); });
+    m->addMenu(move_menu(m, chart::LayerKind::Drawings, l.id, [this, uid = d.uid](const QString& to) { w_->move_drawing_to_layer(uid, to); }));
+    m->addAction("Duplicate", [this, uid = d.uid] { w_->duplicate_drawing(uid); });
+    m->addSeparator();
+    m->addAction("Delete", [this, uid = d.uid] { w_->delete_drawing(uid); });
+    more->setMenu(m);
+    h->addWidget(more);
+    on_click(row, [this, uid = d.uid] { w_->view()->select_drawing(uid); });
+    return row;
+}
+
+void LayerManager::refresh() {
+    tree_->clear();
+    QVector<const chart::LayerState*> list;
+    for (const auto& l : w_->layers()) list.push_back(&l);
+    std::stable_sort(list.begin(), list.end(), [](auto* a, auto* b) { return a->z > b->z; });  // top of list = top of z-order
+    for (const auto* lp : list) {
+        const chart::LayerState l = *lp;
+        auto* item = new QTreeWidgetItem(tree_);
+        tree_->setItemWidget(item, 0, layer_row(l));
+        for (const auto& it : l.items) {
+            auto* child = new QTreeWidgetItem(item);
+            tree_->setItemWidget(child, 0, item_row(l, it));
+        }
+        if (l.kind == chart::LayerKind::Drawings)
+            for (const auto& d : w_->drawings())
+                if (d.layer == l.id) {
+                    auto* child = new QTreeWidgetItem(item);
+                    tree_->setItemWidget(child, 0, drawing_row(l, d));
+                }
+    }
+    tree_->expandAll();
+    set_dirty(w_->dirty());
+}
+
+// ================================================================ chart window
+ChartWindow::ChartWindow(AppContext& ctx, const QString& id, QWidget* parent) : QWidget(parent), ctx_(ctx), id_(id) {
+    auto* v = new QVBoxLayout(this);
+    v->setContentsMargins(0, 0, 0, 0);
+    v->setSpacing(0);
+    auto* bar = new QWidget(this);
+    build_toolbar(bar);
+    v->addWidget(bar);
+    split_ = new QSplitter(Qt::Horizontal, this);
+    view_ = new chart::ChartView(split_);
+    layers_panel_ = new LayerManager(this, split_);
+    split_->addWidget(view_);
+    split_->addWidget(layers_panel_);
+    split_->setStretchFactor(0, 1);
+    layers_panel_->hide();
+    v->addWidget(split_, 1);
+    view_->installEventFilter(this);
+    view_->set_study_lookup([this](const QString& item) { return study_view(item); });
+    factory_setup();
+    apply_layers(false);
+    if (ctx_.hub)
+        plan_sub_ = ctx_.hub->subscribe(hub::PlanTopic{}, this, [this](const hub::PlanFeatures& f) { apply_plan(f); });
+    repaint_.setSingleShot(true);
+    repaint_.setInterval(33);  // charts repaint at most ~30 Hz (design §4.4)
+    connect(&repaint_, &QTimer::timeout, this, [this] {
+        if (series_open_) view_->set_series(ctx_.history->snapshot(open_key_), true);
+        view_->invalidate();
+        check_triggers();
+    });
+    connect(ctx_.history, &history::HistoryService::series_updated, this, &ChartWindow::on_series);
+    connect(ctx_.history, &history::HistoryService::series_live, this, [this](const SeriesKey& k) {
+        if (series_open_ && k == open_key_ && !repaint_.isActive()) repaint_.start();
+    });
+    connect(ctx_.history, &history::HistoryService::fetch_failed, this, [this](const SeriesKey& k, const QString& msg) {
+        if (!series_open_ || !(k == open_key_)) return;
+        status_->setText("⚠ " + msg);
+        last_fetch_error_ = msg;
+        update_empty_hint();
+    });
+    if (ctx_.hub)
+        budget_sub_ = ctx_.hub->subscribe(hub::BudgetTopic{}, this, [this](const hub::ApiBudget& b) {
+            budget_exhausted_ = b.exhausted;
+            update_empty_hint();
+        });
+    connect(ctx_.indicators, &indicators::IndicatorHost::outputs_changed, this, [this](const QString& uid) {
+        if (uid.startsWith(id_ + ":") && !repaint_.isActive()) repaint_.start();
+    });
+    connect(ctx_.indicators, &indicators::IndicatorHost::status_changed, this, [this](const QString& uid) {
+        if (uid.startsWith(id_ + ":")) view_->invalidate();
+    });
+    connect(ctx_.fx, &fx::FxService::history_changed, this, [this] {
+        if (currency_ == CurrencyMode::Base && series_open_) ctx_.history->reload(open_key_);
+    });
+    connect(view_, &chart::ChartView::needs_backfill, this, [this] {
+        if (series_open_) ctx_.history->extend_back(open_key_);
+    });
+    connect(view_, &chart::ChartView::drawing_created, this, [this](chart::Drawing d) {
+        if (d.tool == chart::DrawTool::Text) {
+            bool ok = false;
+            d.text = QInputDialog::getText(this, "Text note", "Text", QLineEdit::Normal, "Note", &ok);
+            if (!ok) return;
+        }
+        change([this, &d] {
+            d.layer = target_layer(chart::LayerKind::Drawings, d.layer);
+            if (auto* l = layer(d.layer)) l->visible = true;  // a new drawing is never hidden on arrival
+            view_->drawings().push_back(d);
+        });
+    });
+    connect(view_, &chart::ChartView::drawing_modified, this, [this](const chart::Drawing& d, const chart::Drawing& before) {
+        // The view has already moved the drawing; the undo point holds it as it was.
+        auto& ds = view_->drawings();
+        for (auto& x : ds)
+            if (x.uid == d.uid) x = before;
+        push_undo();
+        for (auto& x : ds)
+            if (x.uid == d.uid) x = d;
+        set_dirty(true);
+        view_->drawings_changed();
+        if (layers_panel_->isVisible()) layers_panel_->refresh();
+    });
+    // Indicator legend: settings (gear, or double-click the legend or a plotted line), show/hide, remove.
+    connect(view_, &chart::ChartView::item_settings_requested, this, [this](const QString& id) {
+        QTimer::singleShot(0, this, [this, id] { edit_item_settings(id); });
+    });
+    connect(view_, &chart::ChartView::item_visibility_toggled, this, [this](const QString& id) {
+        change([this, id] {
+            if (auto* x = item(id)) x->visible = !x->visible;
+        });
+    });
+    connect(view_, &chart::ChartView::item_remove_requested, this, [this](const QString& id) {
+        QTimer::singleShot(0, this, [this, id] { remove_item(id); });  // undo brings it back
+    });
+    // Saved input values the script no longer declares are dropped from the item as well.
+    connect(ctx_.indicators, &indicators::IndicatorHost::inputs_pruned, this, [this](const QString& uid, const QJsonObject& kept) {
+        if (!uid.startsWith(id_ + ":")) return;
+        if (auto* x = item(uid.mid(id_.size() + 1))) {
+            x->inputs = kept;
+            apply_layers(false);
+        }
+    });
+    connect(view_, &chart::ChartView::drawing_deleted, this, &ChartWindow::delete_drawing);
+    connect(view_, &chart::ChartView::drawing_edit_requested, this, &ChartWindow::edit_drawing);
+    connect(view_, &chart::ChartView::context_menu, this, &ChartWindow::context_menu);
+    connect(view_, &chart::ChartView::view_changed, this, &ChartWindow::state_changed);
+    auto* g = new QShortcut(QKeySequence("Ctrl+G"), this);
+    connect(g, &QShortcut::activated, this, [this] {
+        QDialog d(this);
+        d.setWindowTitle("Go to date");
+        auto* f = new QFormLayout(&d);
+        auto* dt = new QDateTimeEdit(QDateTime::currentDateTime().addDays(-30), &d);
+        dt->setCalendarPopup(true);
+        f->addRow("Date", dt);
+        auto* bb = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel, &d);
+        f->addRow(bb);
+        connect(bb, &QDialogButtonBox::accepted, &d, &QDialog::accept);
+        connect(bb, &QDialogButtonBox::rejected, &d, &QDialog::reject);
+        if (d.exec() == QDialog::Accepted) go_to_time(dt->dateTime().toMSecsSinceEpoch());
+    });
+    auto* uz = new QShortcut(QKeySequence::Undo, this);
+    connect(uz, &QShortcut::activated, this, &ChartWindow::undo);
+    auto* ry = new QShortcut(QKeySequence("Ctrl+Y"), this);
+    connect(ry, &QShortcut::activated, this, &ChartWindow::redo);
+}
+
+ChartWindow::~ChartWindow() {
+    detach_studies();
+    close_series();
+}
+
+bool ChartWindow::eventFilter(QObject* o, QEvent* e) {
+    if (o == view_ && e->type() == QEvent::FocusIn) Q_EMIT focused(this);
+    return QWidget::eventFilter(o, e);
+}
+
+void ChartWindow::build_toolbar(QWidget* bar) {
+    auto* h = new FlowLayout(bar, 2);
+    h->setContentsMargins(4, 2, 4, 2);
+    link_btn_ = tbtn("●", "Symbol-link group", bar);
+    auto* lm = new QMenu(link_btn_);
+    for (int i = 0; i < 5; ++i) lm->addAction(kLinkNames[i], [this, i] { set_link_group(i); });
+    link_btn_->setMenu(lm);
+    link_btn_->setPopupMode(QToolButton::InstantPopup);
+    h->addWidget(link_btn_);
+    symbol_ = new QLineEdit(bar);
+    symbol_->setPlaceholderText("Symbol");
+    symbol_->setMaximumWidth(150);
+    symbol_->setToolTip("Type a symbol (e.g. AAPL.US, VWRL.L) and press Enter, or click \U0001F50D to search");
+    h->addWidget(symbol_);
+    auto* search = tbtn("\U0001F50D", "Search symbols", bar);
+    h->addWidget(search);
+    interval_ = new QComboBox(bar);
+    for (auto iv : all_intervals()) interval_->addItem(interval_name(iv), int(iv));
+    interval_->setCurrentIndex(int(Interval::D1));
+    h->addWidget(interval_);
+    type_btn_ = tbtn("Candles", "Chart type", bar);
+    auto* tm = new QMenu(type_btn_);
+    for (auto t : chart::all_chart_types())
+        tm->addAction(chart::chart_type_name(t), [this, t] { set_chart_type(t); });
+    type_btn_->setMenu(tm);
+    type_btn_->setPopupMode(QToolButton::InstantPopup);
+    h->addWidget(type_btn_);
+    auto* cfg = tbtn("⚙", "Chart settings (type options, colours, session, adjustment)", bar);
+    h->addWidget(cfg);
+    currency_btn_ = tbtn("Actual", "Price axis: Actual (quoted currency) or Base currency", bar, true);
+    h->addWidget(currency_btn_);
+    session_btn_ = tbtn("RTH", "Session: Regular or Extended (intraday)", bar, true);
+    h->addWidget(session_btn_);
+    auto* ind = tbtn("ƒx Indicators", "Add an indicator to the selected indicator layer", bar);
+    h->addWidget(ind);
+    draw_btn_ = tbtn("✎", "Drawing tools (new drawings go on the selected drawings layer)", bar);
+    auto* dm = new QMenu(draw_btn_);
+    for (int i = 1; i <= int(chart::DrawTool::Measure); ++i) {
+        const auto t = chart::DrawTool(i);
+        dm->addAction(chart::draw_tool_name(t), [this, t] {
+            const QString lid = active_layer(chart::LayerKind::Drawings);
+            if (const auto* l = layer(lid); l && l->locked) {
+                QMessageBox::information(this, "Drawings", "The drawings layer '" + l->name + "' is locked. Unlock it, or click another drawings layer in the layer manager.");
+                return;
+            }
+            view_->set_tool(t);
+        });
+    }
+    dm->addSeparator();
+    auto* magnet = dm->addAction("Magnet (snap to OHLC; Shift toggles)");
+    magnet->setCheckable(true);
+    magnet->setChecked(true);
+    connect(magnet, &QAction::toggled, this, [this](bool on) { view_->set_magnet(on); });
+    draw_btn_->setMenu(dm);
+    draw_btn_->setPopupMode(QToolButton::InstantPopup);
+    h->addWidget(draw_btn_);
+    layers_btn_ = tbtn("☰ Layers", "Layer manager", bar, true);
+    h->addWidget(layers_btn_);
+    status_ = new QLabel(bar);
+    status_->setStyleSheet("color: #888; padding-left: 6px;");
+    h->addWidget(status_);
+    connect(symbol_, &QLineEdit::returnPressed, this, [this] {
+        const QString s = symbol_->text().trimmed();
+        if (s.isEmpty()) return;
+        if (auto in = ctx_.master->resolve(s)) {
+            if (set_instrument(*in)) Q_EMIT symbol_chosen(link_, *in);
+        } else {
+            choose_symbol();
+        }
+    });
+    connect(search, &QToolButton::clicked, this, &ChartWindow::choose_symbol);
+    connect(interval_, &QComboBox::currentIndexChanged, this, [this](int i) {
+        const Interval iv = Interval(interval_->itemData(i).toInt());
+        if (iv == iv_) return;
+        set_interval(iv);
+        Q_EMIT interval_chosen(link_, iv);
+    });
+    connect(cfg, &QToolButton::clicked, this, &ChartWindow::chart_settings);
+    connect(currency_btn_, &QToolButton::toggled, this, [this](bool base) {
+        currency_ = base ? CurrencyMode::Base : CurrencyMode::Actual;
+        currency_btn_->setText(base ? "Base " + ctx_.fx->base_currency() : "Actual");
+        if (base) ctx_.fx->need(ctx_.fx->base_currency());
+        close_series();
+        open_series();
+        attach_studies();
+        Q_EMIT state_changed();
+    });
+    connect(session_btn_, &QToolButton::toggled, this, [this](bool ext) {
+        session_ = ext ? SessionMode::Extended : SessionMode::Regular;
+        session_btn_->setText(ext ? "ETH" : "RTH");
+        close_series();
+        open_series();
+        attach_studies();
+        Q_EMIT state_changed();
+    });
+    connect(ind, &QToolButton::clicked, this, [this] {
+        IndicatorCatalogDialog d(ctx_, this);
+        if (d.exec() == QDialog::Accepted && !d.selected().isEmpty()) add_indicator(d.selected());
+    });
+    connect(layers_btn_, &QToolButton::toggled, this, [this](bool on) {
+        layers_panel_->setVisible(on);
+        if (on) layers_panel_->refresh();
+    });
+    set_link_group(0);
+}
+
+QString ChartWindow::title() const {
+    if (!in_.valid()) return "Chart";
+    return in_.symbol() + " - " + interval_name(iv_);  // e.g. "ISPE.L - 1m"; also the dock tab's text
+}
+
+void ChartWindow::set_base_mode(bool on) { currency_btn_->setChecked(on); }
+
+void ChartWindow::set_chart_type(chart::ChartType t) {
+    auto c = view_->config();
+    if (c.type == t) return;
+    c.type = t;
+    view_->set_config(c);
+    type_btn_->setText(chart::chart_type_name(t));
+    update_badges();
+    attach_studies();  // Renko/Kagi studies compute on the same bricks as the chart
+    set_dirty(true);
+}
+
+void ChartWindow::set_link_group(int g) {
+    link_ = std::clamp(g, 0, 4);
+    // Scoped to the button, so its group menu keeps the application's style.
+    link_btn_->setObjectName("linkButton");
+    link_btn_->setStyleSheet(QString("QToolButton#linkButton { color: %1; font-size: 14px; }").arg(kLinkColours[link_].name()));
+    link_btn_->setToolTip(QString("Symbol-link group: %1").arg(kLinkNames[link_]));
+    Q_EMIT state_changed();
+}
+
+SeriesKey ChartWindow::key() const {
+    SeriesKey k{in_.id, iv_, interval_intraday(iv_) ? session_ : SessionMode::Regular, adjust_, {}};
+    if (currency_ == CurrencyMode::Base) k.fx = ctx_.fx->base_currency();
+    return k;
+}
+
+void ChartWindow::close_series() {
+    if (series_open_) ctx_.history->close(open_key_);
+    series_open_ = false;
+}
+
+void ChartWindow::update_empty_hint() {
+    // Why an empty chart is empty, in the order the causes are checked.
+    QString hint;
+    if (in_.valid() && ctx_.demo && !in_.synthetic)
+        hint = "Demo mode has data for the demo symbols only. To load real prices, add your EODHD API key "
+               "(Tools ▸ EODHD API key…) and restart the app.";
+    else if (in_.valid() && !ctx_.demo && ctx_.planner && !ctx_.planner->has_key())
+        hint = "No EODHD API key on this PC. Add it with Tools ▸ EODHD API key… "
+               "(the key is kept in this PC's Windows Credential Manager, so each PC needs it once).";
+    else if (budget_exhausted_)
+        hint = "The EODHD daily API limit is reached; prices load again after it resets (midnight GMT).";
+    else if (!last_fetch_error_.isEmpty())
+        hint = "Prices could not be loaded from EODHD: " + last_fetch_error_;
+    view_->set_empty_hint(hint);
+}
+
+void ChartWindow::open_series() {
+    if (!in_.valid()) return;
+    last_fetch_error_.clear();
+    update_empty_hint();
+    open_key_ = key();
+    series_open_ = true;
+    auto snap = ctx_.history->open(open_key_);
+    view_->set_series(snap, false);
+    const int dec = in_.exchange == "FOREX" ? 5 : -1;
+    QString ccy = currency_ == CurrencyMode::Base ? ctx_.fx->base_currency() + " (converted)" : in_.currency;
+    view_->set_header(in_.code + "." + in_.exchange + "  " + in_.name, ccy, iv_, dec >= 0 ? dec : (snap && !snap->bars.isEmpty() ? auto_decimals(snap->bars.back().c) : 2));
+    const bool base = currency_ == CurrencyMode::Base;
+    view_->set_drawings_read_only(base, "Drawings are displayed converted and are read-only in base-currency mode; switch to Actual to edit them");
+    if (base) {
+        const QString from = in_.currency, to = ctx_.fx->base_currency();
+        auto* fxs = ctx_.fx;
+        view_->set_price_converter([fxs, from, to](Millis t, double price) {
+            const auto r = t > 0 ? fxs->historical(from, to, t) : fxs->live(from, to);
+            return r.valid() ? price * r.value : NAN;
+        });
+    } else {
+        view_->set_price_converter(nullptr);
+    }
+    // Live demand: chart windows at an intraday interval have the highest priority (design §5.3).
+    live_demand_ = ctx_.hub->subscribe(hub::TradeTopic{in_.id}, this, [](const hub::TradeEvent&) {}, hub::Throttle::latest(1000),
+                                       interval_intraday(iv_) ? hub::ChartDemand : hub::WatchlistDemand);
+    feed_sub_ = ctx_.hub->subscribe(hub::FeedStatusTopic{in_.id}, this, [this](const hub::FeedStatus& f) {
+        feed_state_ = f.state == "delayed" ? QString("Delayed %1 min").arg(f.delay_minutes) : f.state == "live" ? QString("Live")
+                      : f.state == "demo" ? QString("Demo feed") : f.state;
+        update_badges();
+    });
+    update_badges();
+    Q_EMIT title_changed(title());
+}
+
+void ChartWindow::update_badges() {
+    QStringList b;
+    if (in_.synthetic) b << "DEMO DATA (synthetic)";
+    if (!feed_state_.isEmpty()) b << feed_state_;
+    const auto t = view_->config().type;
+    if (t == chart::ChartType::HeikinAshi || t == chart::ChartType::Renko || t == chart::ChartType::Kagi)
+        b << chart::chart_type_name(t) + ": synthetic" + (t == chart::ChartType::Renko ? QString(" (box %1)").arg(format_price(view_->renko_box(), -1)) : QString());
+    if (currency_ == CurrencyMode::Base) b << "Base " + ctx_.fx->base_currency();
+    view_->set_badges(b);
+    status_->setText(in_.valid() ? in_.name : QString());
+}
+
+bool ChartWindow::confirm_discard(const Instrument& next) {
+    if (!dirty_ || !in_.valid()) return true;
+    // Only ask when switching would lose something: the next symbol (or the default) has a saved
+    // setup that replaces these layers, or this window has drawings (never carried to another symbol).
+    const bool replaced = ctx_.user->layout_template(next.symbol()) || ctx_.user->layout_template(QString());
+    if (!replaced && view_->drawings().isEmpty()) return true;
+    QMessageBox box(QMessageBox::Question, "Unsaved setup",
+                    QString("This window has unsaved changes to its %1 setup.\n\nSave them as the %1 setup before switching to %2?")
+                        .arg(in_.symbol(), next.symbol()),
+                    QMessageBox::Save | QMessageBox::Discard | QMessageBox::Cancel, this);
+    box.setDefaultButton(QMessageBox::Save);
+    const int r = box.exec();
+    if (r == QMessageBox::Cancel) return false;
+    if (r == QMessageBox::Save) save_symbol_setup();
+    return true;
+}
+
+bool ChartWindow::set_instrument(const Instrument& in, bool load_setup) {
+    if (in.id == in_.id && series_open_) return true;
+    if (load_setup && !confirm_discard(in)) {
+        symbol_->setText(in_.symbol());
+        return false;
+    }
+    close_series();
+    if (load_setup) detach_studies();
+    in_ = in;
+    symbol_->setText(in.symbol());
+    ctx_.fx->need(in.currency);
+    if (!in.synthetic) ctx_.master->ensure_exchange_master(in.exchange);
+    trigger_seen_.clear();
+    if (load_setup) load_setup_for(in);
+    else apply_layers(false);
+    open_series();
+    attach_studies();
+    Q_EMIT state_changed();
+    return true;
+}
+
+void ChartWindow::set_interval(Interval iv) {
+    if (intraday_locked() && interval_intraday(iv)) iv = Interval::D1;  // the plan has no intraday prices
+    if (iv == iv_ && series_open_) return;
+    iv_ = iv;
+    interval_->blockSignals(true);
+    interval_->setCurrentIndex(interval_->findData(int(iv)));
+    interval_->blockSignals(false);
+    session_btn_->setEnabled(interval_intraday(iv) && !intraday_locked());
+    close_series();
+    open_series();
+    attach_studies();
+    view_->drawings_changed();
+    Q_EMIT state_changed();
+}
+
+void ChartWindow::apply_plan(const hub::PlanFeatures& f) {
+    plan_ = f;
+    const bool locked = intraday_locked();
+    const QString why = "Intraday prices are not in your EODHD plan" + (f.intraday_note.isEmpty() ? QString() : " (" + f.intraday_note + ")");
+    if (auto* m = qobject_cast<QStandardItemModel*>(interval_->model()))
+        for (int i = 0; i < interval_->count(); ++i)
+            if (interval_intraday(Interval(interval_->itemData(i).toInt())))
+                if (auto* item = m->item(i)) {
+                    item->setEnabled(!locked);
+                    item->setToolTip(locked ? why : QString());
+                }
+    session_btn_->setToolTip(locked ? "Extended hours need intraday prices, which are not in your EODHD plan"
+                                    : "Session: Regular or Extended (intraday)");
+    if (locked && session_ == SessionMode::Extended) session_btn_->setChecked(false);  // back to the regular session
+    session_btn_->setEnabled(interval_intraday(iv_) && !locked);
+    if (locked && interval_intraday(iv_)) {
+        set_interval(Interval::D1);
+        status_->setText("Intraday prices are not in your EODHD plan: showing daily bars");
+    }
+}
+
+void ChartWindow::go_to_time(Millis t) { view_->go_to_time(t); }
+
+void ChartWindow::set_theme(const chart::Theme& t) { view_->set_theme(t); }
+
+void ChartWindow::on_series(const SeriesKey& k, bool revised) {
+    if (!series_open_ || !(k == open_key_)) return;
+    auto snap = ctx_.history->snapshot(k);
+    view_->set_series(snap, true);
+    if (snap && !snap->bars.isEmpty())
+        view_->set_header(in_.code + "." + in_.exchange + "  " + in_.name,
+                          currency_ == CurrencyMode::Base ? ctx_.fx->base_currency() + " (converted)" : in_.currency, iv_,
+                          in_.exchange == "FOREX" ? 5 : auto_decimals(snap->bars.back().c));
+    if (revised) status_->setText("revised data received — indicators replayed");
+    if (view_->config().type == chart::ChartType::Renko) attach_studies();  // keep the study bricks equal to the chart's
+    check_triggers();
+}
+
+// ---------------------------------------------------------------- layer model
+const QVector<chart::Drawing>& ChartWindow::drawings() const { return view_->drawings(); }
+
+chart::LayerState* ChartWindow::layer(const QString& layer_id) {
+    if (layer_id.isEmpty()) return nullptr;
+    for (auto& l : model_)
+        if (l.id == layer_id) return &l;
+    return nullptr;
+}
+
+chart::LayerItem* ChartWindow::item(const QString& item_id, chart::LayerState** owner) {
+    for (auto& l : model_)
+        for (auto& i : l.items)
+            if (i.id == item_id) {
+                if (owner) *owner = &l;
+                return &i;
+            }
+    return nullptr;
+}
+
+int ChartWindow::next_z(chart::LayerKind kind) const {
+    const int base = kind == chart::LayerKind::Indicator ? 10 : kind == chart::LayerKind::Trigger ? 50 : 100;
+    int z = base;
+    for (const auto& l : model_)
+        if (l.kind == kind) z = std::max(z, l.z + 1);
+    return z;
+}
+
+void ChartWindow::set_active_layer(const QString& layer_id) {
+    const auto* l = layer(layer_id);
+    if (!l || !is_container(l->kind)) return;
+    active_[int(l->kind)] = layer_id;
+    view_->set_drawing_target(active_layer(chart::LayerKind::Drawings));
+    if (layers_panel_->isVisible()) layers_panel_->refresh();
+    Q_EMIT state_changed();
+}
+
+QString ChartWindow::target_layer(chart::LayerKind kind, const QString& requested) {
+    if (const auto* l = layer(requested); l && l->kind == kind) return requested;
+    if (const auto* l = layer(active_layer(kind)); l && l->kind == kind) return l->id;
+    for (const auto& l : model_)
+        if (l.kind == kind) {
+            active_[int(kind)] = l.id;
+            return l.id;
+        }
+    return add_layer(kind);  // first indicator/trigger/drawing creates its layer
+}
+
+QString ChartWindow::add_layer(chart::LayerKind kind, const QString& name) {
+    chart::LayerState l;
+    l.id = chart::new_uid("lyr");
+    l.kind = kind;
+    l.name = name.isEmpty() ? kind_title(kind) : name;
+    l.icon = kind_icon(kind);
+    l.z = next_z(kind);
+    model_.push_back(l);
+    active_[int(kind)] = l.id;
+    return l.id;
+}
+
+void ChartWindow::add_layer_interactive(chart::LayerKind kind) {
+    const QString suggestion = kind == chart::LayerKind::Drawings ? "Support levels" : kind == chart::LayerKind::Trigger ? "Alerts" : "Trend";
+    bool ok = false;
+    const QString name = QInputDialog::getText(this, kind_title(kind) + " layer", "Name", QLineEdit::Normal, suggestion, &ok);
+    if (!ok || name.trimmed().isEmpty()) return;
+    change([this, kind, name] { add_layer(kind, name.trimmed()); });
+}
+
+void ChartWindow::push_undo() {
+    undo_.push_back(layers_json(true));
+    if (undo_.size() > 50) undo_.removeFirst();
+    redo_.clear();
+}
+
+void ChartWindow::change(const std::function<void()>& f, bool reattach) {
+    push_undo();
+    f();
+    apply_layers(reattach);
+    set_dirty(true);
+}
+
+void ChartWindow::change_live(const std::function<void()>& f) {
+    f();
+    apply_layers(false, false);  // the layer manager is being dragged; do not rebuild it
+    set_dirty(true);
+}
+
+void ChartWindow::set_dirty(bool d) {
+    dirty_ = d;
+    layers_panel_->set_dirty(d);
+    Q_EMIT state_changed();
+}
+
+void ChartWindow::apply_layers(bool reattach, bool refresh_panel) {
+    // Flatten the layers for the view: each indicator or trigger becomes one render entry that takes
+    // its layer's visibility, z-order, opacity and lock. Everything shares the window's axes.
+    QVector<chart::LayerState> r;
+    for (const auto& l : model_) {
+        if (holds_items(l.kind)) {
+            for (int k = 0; k < l.items.size(); ++k) {
+                const auto& it = l.items[k];
+                chart::LayerState e;
+                e.id = it.id;
+                e.kind = l.kind;
+                e.name = it.name;
+                e.icon = it.icon;
+                e.visible = l.visible && it.visible;
+                e.z = l.z * 64 + k;
+                e.opacity = l.opacity;
+                e.locked = l.locked;
+                e.pane = it.pane;
+                if (it.is_fill()) {  // a fill lives in its centre line's pane
+                    if (const auto* c = item(it.config["fill"].toObject()["centre"].toObject()["item"].toString())) e.pane = c->pane;
+                }
+                e.style = it.style;
+                e.inputs = it.inputs;
+                e.script = it.script;
+                e.config = it.config;
+                r.push_back(e);
+            }
+        } else {
+            chart::LayerState e = l;
+            e.items.clear();
+            e.z = l.z * 64;
+            r.push_back(e);
+        }
+    }
+    // Keep the drawing target valid (it may have been deleted).
+    for (auto kind : {chart::LayerKind::Indicator, chart::LayerKind::Trigger, chart::LayerKind::Drawings}) {
+        const auto* a = layer(active_layer(kind));
+        if (!a || a->kind != kind) {
+            active_.remove(int(kind));
+            for (const auto& l : model_)
+                if (l.kind == kind) {
+                    active_[int(kind)] = l.id;
+                    break;
+                }
+        }
+    }
+    view_->layers() = r;
+    view_->set_drawing_target(active_layer(chart::LayerKind::Drawings));
+    view_->layers_changed();
+    view_->drawings_changed();
+    if (refresh_panel && layers_panel_->isVisible()) layers_panel_->refresh();
+    if (reattach) attach_studies();
+    Q_EMIT state_changed();
+}
+
+QJsonArray ChartWindow::layers_json(bool with_drawings) const {
+    QJsonArray a;
+    for (const auto& l : model_) {
+        QJsonObject o = l.to_json();
+        if (l.kind == chart::LayerKind::Drawings) {
+            QJsonArray ds;
+            if (with_drawings)
+                for (const auto& d : view_->drawings())
+                    if (d.layer == l.id) ds.append(d.to_json());
+            o["drawings"] = ds;
+        }
+        a.append(o);
+    }
+    return a;
+}
+
+void ChartWindow::load_layers_json(const QJsonArray& a) {
+    model_.clear();
+    auto& ds = view_->drawings();
+    ds.clear();
+    for (const auto& v : a) {
+        const QJsonObject o = v.toObject();
+        auto l = chart::LayerState::from_json(o);
+        if (l.id.isEmpty()) l.id = chart::new_uid("lyr");
+        if (holds_items(l.kind) && !o.contains("items") && (o.contains("script") || o.contains("config"))) {
+            // Earlier format: one indicator or trigger per layer. It becomes a layer holding that item
+            // (the item keeps the old id, so trigger rules that refer to it still work).
+            auto it = chart::LayerItem::from_json(QJsonObject{{"id", l.id},
+                                                              {"name", l.name},
+                                                              {"icon", l.icon},
+                                                              {"pane", o["pane"].toInt()},
+                                                              {"script", o["script"]},
+                                                              {"inputs", o["inputs"]},
+                                                              {"style", o["style"]},
+                                                              {"config", o["config"]}});
+            l.id = chart::new_uid("lyr");
+            l.pane = 0;
+            l.style = {};
+            l.items = {it};
+        }
+        if (l.kind == chart::LayerKind::Drawings)
+            for (const auto& dv : o["drawings"].toArray()) {
+                auto d = chart::Drawing::from_json(dv.toObject());
+                d.layer = l.id;
+                ds.push_back(d);
+            }
+        model_.push_back(l);
+    }
+    bool has_chart = false;
+    for (const auto& l : model_) has_chart |= l.kind == chart::LayerKind::Chart;
+    if (!has_chart) {
+        chart::LayerState c;
+        c.id = "chart";
+        c.kind = chart::LayerKind::Chart;
+        c.name = "Chart";
+        c.icon = "chart";
+        model_.prepend(c);
+    }
+}
+
+void ChartWindow::factory_setup() {
+    model_.clear();
+    view_->drawings().clear();
+    active_.clear();
+    chart::LayerState chart_layer;
+    chart_layer.id = "chart";
+    chart_layer.kind = chart::LayerKind::Chart;
+    chart_layer.name = "Chart";
+    chart_layer.icon = "chart";
+    model_.push_back(chart_layer);
+    chart::LayerState vol;
+    vol.id = "volume";
+    vol.kind = chart::LayerKind::Volume;
+    vol.name = "Volume";
+    vol.icon = "volume";
+    vol.z = -10;
+    vol.style = QJsonObject{{"height", 0.2}, {"show_ma", true}, {"ma", 20}};
+    model_.push_back(vol);
+    chart::LayerState dr;
+    dr.id = "drawings";
+    dr.kind = chart::LayerKind::Drawings;
+    dr.name = "Drawings";
+    dr.icon = "drawings";
+    dr.z = 100;
+    model_.push_back(dr);
+    active_[int(chart::LayerKind::Drawings)] = dr.id;
+}
+
+QJsonObject ChartWindow::setup(bool with_drawings) const {
+    QJsonObject active;
+    for (auto it = active_.begin(); it != active_.end(); ++it) active[chart::layer_kind_name(chart::LayerKind(it.key()))] = it.value();
+    return QJsonObject{{"schema", "swa_setup_v1"}, {"chart", view_->config().to_json()}, {"layers", layers_json(with_drawings)}, {"active", active}};
+}
+
+void ChartWindow::apply_setup(const QJsonObject& s) {
+    detach_studies();
+    if (s.contains("chart")) {
+        view_->set_config(chart::ChartConfig::from_json(s["chart"].toObject()));
+        type_btn_->setText(chart::chart_type_name(view_->config().type));
+    }
+    load_layers_json(s["layers"].toArray());
+    active_.clear();
+    const auto act = s["active"].toObject();
+    for (auto it = act.begin(); it != act.end(); ++it)
+        if (const auto* l = layer(it.value().toString())) active_[int(l->kind)] = l->id;
+    apply_layers(false);
+    update_badges();
+}
+
+void ChartWindow::load_setup_for(const Instrument& in) {
+    if (auto s = ctx_.user->layout_template(in.symbol())) {
+        apply_setup(*s);
+    } else if (auto d = ctx_.user->layout_template(QString())) {
+        apply_setup(*d);
+    } else {
+        // No saved setups yet: keep this window's chart settings and layers. Drawings belong to the
+        // symbol they were drawn on, so they are not carried over.
+        view_->drawings().clear();
+        apply_layers(false);
+    }
+    undo_.clear();
+    redo_.clear();
+    set_dirty(false);
+}
+
+void ChartWindow::save_symbol_setup() {
+    if (!in_.valid()) return;
+    ctx_.user->save_layout_template(in_.symbol(), setup(true));
+    set_dirty(false);
+    status_->setText("Saved the " + in_.symbol() + " setup");
+}
+
+void ChartWindow::save_default_setup() {
+    ctx_.user->save_layout_template(QString(), setup(false));
+    status_->setText("Saved as the default setup (used for symbols without their own; drawings are not included)");
+}
+
+void ChartWindow::load_default_setup() {
+    const auto d = ctx_.user->layout_template(QString());
+    if (!d) {
+        QMessageBox::information(this, "Load default", "No default setup has been saved yet. Use Save ▸ Save as default first.");
+        return;
+    }
+    push_undo();
+    apply_setup(*d);
+    attach_studies();
+    set_dirty(true);
+}
+
+// ---------------------------------------------------------------- studies
+chart::StudyView ChartWindow::study_view(const QString& item_id) const {
+    chart::StudyView sv;
+    const auto* s = ctx_.indicators->study(study_uid(item_id));
+    if (!s) return sv;
+    sv.model = &s->model;
+    sv.desc = s->has_descriptor ? &s->descriptor : nullptr;
+    sv.notices = s->notices;
+    for (const auto& d : s->model.diagnostics) sv.notices << QString::fromStdString(d.message);
+    if (s->suspended) sv.notices << s->suspended_reason;
+    sv.error = s->error;
+    sv.suspended = s->suspended;
+    sv.running = s->state == trading::RunState::Running;
+    return sv;
+}
+
+void ChartWindow::attach_study(const chart::LayerItem& it) {
+    if (it.script.isEmpty() || !in_.valid()) return;
+    indicators::StudyContext c;
+    c.instrument = in_;
+    c.interval = iv_;
+    c.session = interval_intraday(iv_) ? session_ : SessionMode::Regular;
+    c.adjust = adjust_;
+    if (currency_ == CurrencyMode::Base) c.fx = ctx_.fx->base_currency();
+    const auto t = view_->config().type;
+    if (t == chart::ChartType::Renko) {
+        c.transform = indicators::Transform::Renko;
+        c.transform_param = view_->renko_box();
+    } else if (t == chart::ChartType::Kagi) {
+        c.transform = indicators::Transform::Kagi;
+        c.transform_param = view_->config().kagi_pct;
+    } else if (t == chart::ChartType::HeikinAshi && view_->config().indicators_on_chart_data) {
+        c.transform = indicators::Transform::HeikinAshi;
+    }
+    ctx_.indicators->attach(study_uid(it.id), it.script, c, QString::fromUtf8(QJsonDocument(it.inputs).toJson(QJsonDocument::Compact)));
+}
+
+void ChartWindow::attach_studies() {
+    for (const auto& l : model_)
+        if (l.kind == chart::LayerKind::Indicator)
+            for (const auto& it : l.items) attach_study(it);
+    view_->invalidate();
+}
+
+void ChartWindow::detach_studies() {
+    for (const auto& l : model_)
+        if (l.kind == chart::LayerKind::Indicator)
+            for (const auto& it : l.items) ctx_.indicators->detach(study_uid(it.id));
+}
+
+void ChartWindow::scripts_reloaded(const QString& script_id) {
+    for (const auto& l : model_)
+        if (l.kind == chart::LayerKind::Indicator)
+            for (const auto& it : l.items)
+                if (it.script == script_id) attach_study(it);
+}
+
+void ChartWindow::undo() {
+    if (undo_.isEmpty()) return;
+    redo_.push_back(layers_json(true));
+    const QJsonArray prev = undo_.takeLast();
+    detach_studies();
+    load_layers_json(prev);
+    apply_layers(true);
+    set_dirty(true);
+}
+
+void ChartWindow::redo() {
+    if (redo_.isEmpty()) return;
+    undo_.push_back(layers_json(true));
+    const QJsonArray next = redo_.takeLast();
+    detach_studies();
+    load_layers_json(next);
+    apply_layers(true);
+    set_dirty(true);
+}
+
+// ---------------------------------------------------------------- layers
+void ChartWindow::remove_layer(const QString& layer_id) {
+    const auto* l = layer(layer_id);
+    if (!l || l->kind == chart::LayerKind::Chart || l->kind == chart::LayerKind::Volume) return;  // hidden, not removed
+    int n = l->items.size();
+    for (const auto& d : view_->drawings()) n += d.layer == layer_id;
+    if (n > 0 && QMessageBox::question(this, "Delete layer", QString("Delete the layer '%1' and the %2 item(s) on it?").arg(l->name).arg(n)) != QMessageBox::Yes)
+        return;
+    change([this, layer_id] {
+        for (int i = 0; i < model_.size(); ++i) {
+            if (model_[i].id != layer_id) continue;
+            for (const auto& it : model_[i].items)
+                if (!it.script.isEmpty()) ctx_.indicators->detach(study_uid(it.id));
+            model_.removeAt(i);
+            break;
+        }
+        auto& ds = view_->drawings();
+        for (int i = ds.size() - 1; i >= 0; --i)
+            if (ds[i].layer == layer_id) ds.removeAt(i);
+    });
+}
+
+void ChartWindow::duplicate_layer(const QString& layer_id) {
+    const auto* src = layer(layer_id);
+    if (!src || !is_container(src->kind)) return;
+    chart::LayerState c = *src;
+    change([this, c, layer_id]() mutable {
+        c.id = chart::new_uid("lyr");
+        c.name += " (copy)";
+        c.z = next_z(c.kind);
+        const int base = view_->pane_for_new_layer();
+        QHash<int, int> panes;
+        for (auto& it : c.items) {
+            it.id = chart::new_uid(c.kind == chart::LayerKind::Indicator ? "ind" : "trg");
+            if (it.pane != 0) {
+                if (!panes.contains(it.pane)) panes[it.pane] = base + panes.size();
+                it.pane = panes[it.pane];
+            }
+        }
+        QVector<chart::Drawing> copies;
+        for (const auto& d : view_->drawings())
+            if (d.layer == layer_id) {
+                auto x = d;
+                x.uid = chart::new_uid("d");
+                x.layer = c.id;
+                copies.push_back(x);
+            }
+        view_->drawings() += copies;
+        model_.push_back(c);
+        for (const auto& it : c.items) attach_study(it);
+    });
+}
+
+void ChartWindow::move_layer(const QString& layer_id, int dz) {
+    QVector<int> order;
+    for (int i = 0; i < model_.size(); ++i) order.push_back(i);
+    std::stable_sort(order.begin(), order.end(), [this](int a, int b) { return model_[a].z < model_[b].z; });
+    int pos = -1;
+    for (int i = 0; i < order.size(); ++i)
+        if (model_[order[i]].id == layer_id) pos = i;
+    const int to = pos + dz;
+    if (pos < 0 || to < 0 || to >= order.size()) return;
+    change([&] {
+        std::swap(order[pos], order[to]);
+        // Re-number in the new order, keeping the chart layer at z 0.
+        int chart_rank = 0;
+        for (int i = 0; i < order.size(); ++i)
+            if (model_[order[i]].kind == chart::LayerKind::Chart) chart_rank = i;
+        for (int i = 0; i < order.size(); ++i) model_[order[i]].z = (i - chart_rank) * 2;
+    });
+}
+
+// ---------------------------------------------------------------- indicators and triggers
+QVector<PlotChoice> ChartWindow::plot_choices(QVector<QPair<QString, QString>>* alerts) const {
+    QVector<PlotChoice> plots;
+    for (const auto& l : model_) {
+        if (l.kind != chart::LayerKind::Indicator) continue;
+        for (const auto& it : l.items) {
+            const auto* s = ctx_.indicators->study(study_uid(it.id));
+            if (!s || !s->has_descriptor) continue;
+            for (const auto& p : s->descriptor.plots)
+                if (!p.is_level) plots.push_back({it.id, it.name, p.id.value(), QString::fromStdString(p.title)});
+            if (alerts)
+                for (const auto& a : s->descriptor.alert_conditions)
+                    alerts->push_back({it.id + "|" + QString::fromStdString(a.key), it.name + ": " + QString::fromStdString(a.key)});
+        }
+    }
+    return plots;
+}
+
+void ChartWindow::add_indicator(const QString& script_id_in, const QJsonObject& inputs_in, const QString& layer_id) {
+    // The former SMA and EMA scripts are the MA script with its Type set.
+    QString script_id = script_id_in;
+    QJsonObject inputs = inputs_in;
+    if (script_id == "swa.sma" || script_id == "swa.ema") {
+        inputs["ma_type"] = script_id == "swa.sma" ? "sma" : "ema";
+        script_id = "swa.ma";
+    }
+    int items = 0;
+    for (const auto& l : model_) items += l.items.size();
+    if (items >= 32) {
+        QMessageBox::information(this, "Layers", "This window already holds 32 indicators and triggers, the most a window can run.");
+        return;
+    }
+    const auto desc = ctx_.indicators->script_descriptor(script_id);
+    if (!desc) {
+        QMessageBox::information(this, "Add indicator",
+                                 "'" + script_id + "' is not loaded yet (it may still be building, or its build failed). "
+                                 "Try again in a moment, or open it in the script editor to see the build problems.");
+        return;
+    }
+    chart::LayerItem it;
+    it.id = chart::new_uid("ind");
+    it.script = script_id;
+    it.inputs = inputs;
+    if (inputs.isEmpty()) {  // a saved default (Settings > Defaults > Save as default) applies to new instances
+        const QJsonObject d = saved_indicator_default(script_id);
+        it.inputs = d["inputs"].toObject();
+        it.style = d["style"].toObject();
+    }
+    it.name = QString::fromStdString(desc->hints.default_name.empty() ? desc->name : desc->hints.default_name);
+    it.icon = QString::fromStdString(desc->hints.icon);
+    it.pane = desc->overlay ? 0 : view_->pane_for_new_layer();
+    change([this, &it, layer_id] {
+        if (auto* l = layer(target_layer(chart::LayerKind::Indicator, layer_id))) l->items.push_back(it);
+    });
+    attach_study(it);
+}
+
+QVector<FillLineChoice> ChartWindow::fill_line_choices() const {
+    QVector<FillLineChoice> out;
+    for (const auto& l : model_) {
+        if (l.kind != chart::LayerKind::Indicator) continue;
+        for (const auto& it : l.items) {
+            if (it.is_fill() || it.script.isEmpty()) continue;
+            const auto* s = ctx_.indicators->study(study_uid(it.id));
+            const auto desc = s && s->has_descriptor ? std::optional(s->descriptor) : ctx_.indicators->script_descriptor(it.script);
+            if (!desc) continue;
+            const QString sum = chart::ChartView::input_summary(*desc, it.inputs);
+            const QString who = it.name + (sum.isEmpty() ? QString() : " " + sum);
+            for (const auto& p : desc->plots) {
+                const bool line = p.style == trading::chart::PlotStyle::Line || p.style == trading::chart::PlotStyle::StepLine ||
+                                  p.style == trading::chart::PlotStyle::StepLineDiamond || p.style == trading::chart::PlotStyle::Area;
+                if (!p.is_level && (!line || !p.visible)) continue;  // lines and levels only, not hidden helpers
+                out.push_back({it.id, p.id.value(), who + ": " + QString::fromStdString(p.title) + (p.is_level ? " (level)" : ""), it.pane});
+            }
+        }
+    }
+    return out;
+}
+
+void ChartWindow::add_fill(const QString& layer_id) {
+    const auto lines = fill_line_choices();
+    if (lines.size() < 2) {
+        QMessageBox::information(this, "Fill", "A fill needs two lines: add indicators first (an indicator with levels, such as RSI, "
+                                               "also offers its levels).");
+        return;
+    }
+    FillDialog d(lines, {}, {}, this);
+    if (d.exec() != QDialog::Accepted) return;
+    chart::LayerItem it;
+    it.id = chart::new_uid("fill");
+    it.name = d.name();
+    it.icon = "other";
+    it.config = QJsonObject{{"fill", d.fill()}};
+    change([this, &it, layer_id] {
+        if (auto* l = layer(target_layer(chart::LayerKind::Indicator, layer_id))) l->items.push_back(it);
+    });
+}
+
+void ChartWindow::add_trigger(const QString& layer_id) {
+    QVector<QPair<QString, QString>> alerts;
+    const auto plots = plot_choices(&alerts);
+    chart::TriggerRule r;
+    r.a.kind = "price";
+    r.a.field = "close";
+    r.b.kind = plots.isEmpty() ? "const" : "plot";
+    if (!plots.isEmpty()) {
+        r.b.layer = plots.front().layer;
+        r.b.plot = plots.front().plot;
+    }
+    r.b.value = view_->display_bars().isEmpty() ? 0 : view_->display_bars().back().c;
+    TriggerRuleDialog d(r, plots, alerts, this);
+    if (d.exec() != QDialog::Accepted) return;
+    chart::LayerItem it;
+    it.id = chart::new_uid("trg");
+    it.name = d.name();
+    it.icon = "trigger";
+    it.config = QJsonObject{{"rule", d.rule().to_json()}};
+    trigger_seen_[it.id] = view_->display_bars().size();
+    change([this, &it, layer_id] {
+        if (auto* l = layer(target_layer(chart::LayerKind::Trigger, layer_id))) l->items.push_back(it);
+    });
+}
+
+void ChartWindow::remove_item(const QString& item_id) {
+    change([this, item_id] {
+        for (auto& l : model_)
+            for (int i = 0; i < l.items.size(); ++i)
+                if (l.items[i].id == item_id) {
+                    if (!l.items[i].script.isEmpty()) ctx_.indicators->detach(study_uid(item_id));
+                    l.items.removeAt(i);
+                    return;
+                }
+    });
+}
+
+void ChartWindow::duplicate_item(const QString& item_id) {
+    chart::LayerState* owner = nullptr;
+    const auto* src = item(item_id, &owner);
+    if (!src) return;
+    chart::LayerItem c = *src;
+    c.id = chart::new_uid(owner->kind == chart::LayerKind::Indicator ? "ind" : "trg");
+    c.name += " (copy)";
+    if (c.pane != 0) c.pane = view_->pane_for_new_layer();
+    const QString lid = owner->id;
+    change([this, c, lid] {
+        if (auto* l = layer(lid)) l->items.push_back(c);
+    });
+    attach_study(c);
+}
+
+void ChartWindow::move_item_to_layer(const QString& item_id, const QString& layer_id) {
+    chart::LayerState* owner = nullptr;
+    if (!item(item_id, &owner)) return;
+    const auto kind = owner->kind;
+    QString name;
+    if (layer_id.isEmpty()) {
+        bool ok = false;
+        name = QInputDialog::getText(this, "New " + kind_title(kind).toLower() + " layer", "Name", QLineEdit::Normal, kind_title(kind), &ok);
+        if (!ok || name.trimmed().isEmpty()) return;
+    }
+    change([this, item_id, layer_id, kind, name] {
+        chart::LayerState* from = nullptr;
+        auto* it = item(item_id, &from);
+        if (!it) return;
+        const chart::LayerItem moved = *it;
+        const QString to = layer_id.isEmpty() ? add_layer(kind, name.trimmed()) : layer_id;
+        auto* dest = layer(to);
+        if (!dest || dest->kind != kind || dest == from) return;
+        for (int i = 0; i < from->items.size(); ++i)
+            if (from->items[i].id == item_id) {
+                from->items.removeAt(i);
+                break;
+            }
+        layer(to)->items.push_back(moved);  // the study keeps its id, so it is not recreated
+    });
+}
+
+void ChartWindow::move_item_to_pane(const QString& item_id, bool new_pane) {
+    const int p = new_pane ? view_->pane_for_new_layer() : 0;
+    change([this, item_id, p] {
+        if (auto* it = item(item_id)) it->pane = p;
+    });
+}
+
+void ChartWindow::edit_volume_settings() {
+    auto* l = layer("volume");
+    if (!l) return;
+    bool ok = false;
+    const int ma = QInputDialog::getInt(this, "Volume", "Volume moving average length (0 = off)", l->style["show_ma"].toBool(true) ? l->style["ma"].toInt(20) : 0, 0, 500, 1, &ok);
+    if (!ok) return;
+    change([this, ma] {
+        if (auto* v = layer("volume")) {
+            v->style["ma"] = ma;
+            v->style["show_ma"] = ma > 1;
+        }
+    });
+}
+
+void ChartWindow::edit_item_settings(const QString& item_id) {
+    chart::LayerState* owner = nullptr;
+    auto* it = item(item_id, &owner);
+    if (!it) return;
+    if (owner->kind == chart::LayerKind::Trigger) {
+        QVector<QPair<QString, QString>> alerts;
+        const auto plots = plot_choices(&alerts);
+        TriggerRuleDialog d(chart::TriggerRule::from_json(it->config["rule"].toObject()), plots, alerts, this);
+        if (d.exec() != QDialog::Accepted) return;
+        const auto rule = d.rule().to_json();
+        const QString name = d.name();
+        change([this, item_id, rule, name] {
+            if (auto* x = item(item_id)) {
+                x->config["rule"] = rule;
+                if (!name.isEmpty()) x->name = name;
+            }
+        });
+        return;
+    }
+    if (it->is_fill()) {
+        FillDialog d(fill_line_choices(), it->config["fill"].toObject(), it->name, this);
+        if (d.exec() != QDialog::Accepted) return;
+        const QJsonObject fill = d.fill();
+        const QString name = d.name();
+        change([this, item_id, fill, name] {
+            if (auto* x = item(item_id)) {
+                x->config["fill"] = fill;
+                x->name = name;
+            }
+        });
+        return;
+    }
+    const auto* s = ctx_.indicators->study(study_uid(it->id));
+    auto desc = s && s->has_descriptor ? s->descriptor : ctx_.indicators->script_descriptor(it->script).value_or(trading::chart::StudyDescriptor{});
+    chart::LayerState flat;
+    flat.id = it->id;
+    flat.kind = chart::LayerKind::Indicator;
+    flat.name = it->name;
+    flat.visible = it->visible;
+    flat.script = it->script;
+    flat.inputs = it->inputs;
+    flat.style = it->style;
+    const chart::LayerItem original = *it;
+    const bool was_dirty = dirty_;
+    const QString script = it->script;
+    LayerSettingsDialog dlg(flat, &desc, saved_indicator_default(script), this);
+    auto set = [](chart::LayerItem& y, const QJsonObject& inputs, const QJsonObject& style, bool visible, const QString& name) {
+        y.inputs = inputs;
+        y.style = style;
+        y.visible = visible;
+        if (!name.isEmpty()) y.name = name;
+    };
+    // Preview: the chart follows the dialog without undo points. A changed input re-runs the
+    // script's define() with the new values in the already-built module (NTF §9.10): no rebuild.
+    connect(&dlg, &LayerSettingsDialog::applied, this, [this, item_id, set](const chart::LayerState& nl) {
+        auto* x = item(item_id);
+        if (!x) return;
+        const bool inputs_changed = x->inputs != nl.inputs;
+        change_live([&] { set(*x, nl.inputs, nl.style, nl.visible, nl.name); });
+        if (inputs_changed) attach_study(*x);
+        if (layers_panel_->isVisible()) layers_panel_->refresh();
+    });
+    connect(&dlg, &LayerSettingsDialog::save_default, this, [this, script](const QJsonObject& d) {
+        ctx_.user->set_setting("indicator_defaults/" + script, d.isEmpty() ? QVariant() : QVariant(d.toVariantMap()));
+    });
+    const bool ok = dlg.exec() == QDialog::Accepted;
+    auto* x = item(item_id);
+    if (!x) return;
+    const chart::LayerItem now = *x;
+    // Back to where the dialog started; OK then applies the result as one undo step.
+    set(*x, original.inputs, original.style, original.visible, original.name);
+    const bool same = now.inputs == original.inputs && now.style == original.style && now.visible == original.visible &&
+                      now.name == original.name;
+    if (!ok || same) {
+        change_live([] {});
+        if (now.inputs != original.inputs) attach_study(*x);
+        set_dirty(was_dirty);
+        if (layers_panel_->isVisible()) layers_panel_->refresh();
+        return;
+    }
+    change([this, item_id, now, set] {
+        if (auto* y = item(item_id)) set(*y, now.inputs, now.style, now.visible, now.name);
+    });  // the study already runs with `now`'s inputs
+}
+
+QJsonObject ChartWindow::saved_indicator_default(const QString& script_id) const {
+    return QJsonObject::fromVariantMap(ctx_.user->setting("indicator_defaults/" + script_id).toMap());
+}
+
+QString ChartWindow::input_summary(const chart::LayerItem& it) const {
+    if (it.is_fill()) {  // "outlier vs centre"
+        const QJsonObject f = it.config["fill"].toObject();
+        auto label = [this](const QJsonObject& ref) {
+            for (const auto& c : fill_line_choices())
+                if (c.item == ref["item"].toString() && c.plot == quint64(ref["plot"].toDouble())) return c.label;
+            return QString("(missing line)");
+        };
+        return label(f["outlier"].toObject()) + " vs " + label(f["centre"].toObject());
+    }
+    const auto* s = ctx_.indicators->study(study_uid(it.id));
+    const auto desc = s && s->has_descriptor ? std::optional(s->descriptor) : ctx_.indicators->script_descriptor(it.script);
+    return desc ? chart::ChartView::input_summary(*desc, it.inputs) : QString();
+}
+
+void ChartWindow::edit_item_script(const QString& item_id) {
+    if (const auto* it = item(item_id); it && !it->script.isEmpty() && ctx_.open_script) ctx_.open_script(it->script);
+}
+
+// ---------------------------------------------------------------- drawings
+void ChartWindow::edit_drawing(const QString& uid) {
+    for (const auto& d : view_->drawings())
+        if (d.uid == uid) {
+            DrawingStyleDialog dlg(d, this);
+            if (dlg.exec() != QDialog::Accepted) return;
+            const auto nd = dlg.drawing();
+            change([this, uid, nd] {
+                for (auto& x : view_->drawings())
+                    if (x.uid == uid) x = nd;
+            });
+            return;
+        }
+}
+
+void ChartWindow::duplicate_drawing(const QString& uid) {
+    change([this, uid] {
+        for (const auto& d : view_->drawings())
+            if (d.uid == uid) {
+                chart::Drawing c = d;
+                c.uid = chart::new_uid("d");
+                for (auto& a : c.anchors) a.price *= 1.01;
+                view_->drawings().push_back(c);
+                return;
+            }
+    });
+}
+
+void ChartWindow::delete_drawing(const QString& uid) {
+    bool found = false;
+    for (const auto& d : view_->drawings()) found |= d.uid == uid;
+    if (!found) return;
+    change([this, uid] {
+        auto& ds = view_->drawings();
+        for (int i = 0; i < ds.size(); ++i)
+            if (ds[i].uid == uid) {
+                ds.removeAt(i);
+                return;
+            }
+    });
+}
+
+void ChartWindow::move_drawing_to_layer(const QString& uid, const QString& layer_id) {
+    QString name;
+    if (layer_id.isEmpty()) {
+        bool ok = false;
+        name = QInputDialog::getText(this, "New drawings layer", "Name", QLineEdit::Normal, "Drawings", &ok);
+        if (!ok || name.trimmed().isEmpty()) return;
+    }
+    change([this, uid, layer_id, name] {
+        const QString to = layer_id.isEmpty() ? add_layer(chart::LayerKind::Drawings, name.trimmed()) : layer_id;
+        const auto* dest = layer(to);
+        if (!dest || dest->kind != chart::LayerKind::Drawings) return;
+        for (auto& d : view_->drawings())
+            if (d.uid == uid) d.layer = to;
+    });
+}
+
+// ---------------------------------------------------------------- triggers
+void ChartWindow::check_triggers() {
+    const auto& bars = view_->display_bars();
+    if (bars.isEmpty()) return;
+    auto snap = view_->series();
+    const int confirmed = bars.size() - (snap && !snap->tail.isEmpty() ? 1 : 0);
+    for (const auto& l : view_->layers()) {  // flattened: one entry per trigger
+        if (l.kind != chart::LayerKind::Trigger) continue;
+        const int seen = trigger_seen_.value(l.id, -1);
+        if (seen < 0) {
+            trigger_seen_[l.id] = confirmed;  // history markers are drawn, not announced
+            continue;
+        }
+        if (confirmed <= seen) continue;
+        const auto rule = chart::TriggerRule::from_json(l.config["rule"].toObject());
+        for (const auto& hit : view_->trigger_hits(l.id)) {
+            if (hit.index < seen || hit.index >= confirmed) continue;
+            TriggerEvent e;
+            e.time = hit.time;
+            e.symbol = in_.symbol();
+            e.window_title = title();
+            e.window_id = id_;
+            e.layer = l.name;
+            e.message = QString(hit.message).replace("{{ticker}}", in_.code).replace("{{interval}}", interval_name(iv_))
+                            .replace("{{close}}", format_price(bars[hit.index].c, -1))
+                            .replace("{{time}}", QDateTime::fromMSecsSinceEpoch(hit.time).toString(Qt::ISODate));
+            Q_EMIT trigger_event(e);
+            if (rule.sound) QApplication::beep();
+            if (rule.notify) QApplication::alert(window());
+        }
+        trigger_seen_[l.id] = confirmed;
+    }
+}
+
+void ChartWindow::choose_symbol() {
+    SymbolSearchDialog d(ctx_, this, symbol_->text().trimmed());
+    if (d.exec() != QDialog::Accepted || !d.selected()) return;
+    auto in = *d.selected();
+    if (!in.id) in.id = ctx_.master->ensure(in);
+    if (set_instrument(in)) Q_EMIT symbol_chosen(link_, in);
+}
+
+void ChartWindow::chart_settings() {
+    ChartConfigDialog d(view_->config(), session_, adjust_, interval_intraday(iv_), this);
+    if (d.exec() != QDialog::Accepted) return;
+    const auto old = view_->config();
+    view_->set_config(d.config());
+    type_btn_->setText(chart::chart_type_name(d.config().type));
+    const bool data_changed = d.session() != session_ || d.adjust() != adjust_;
+    session_ = d.session();
+    adjust_ = d.adjust();
+    session_btn_->blockSignals(true);
+    session_btn_->setChecked(session_ == SessionMode::Extended);
+    session_btn_->setText(session_ == SessionMode::Extended ? "ETH" : "RTH");
+    session_btn_->blockSignals(false);
+    if (data_changed) {
+        close_series();
+        open_series();
+    }
+    if (data_changed || old.type != d.config().type || old.indicators_on_chart_data != d.config().indicators_on_chart_data ||
+        old.renko_box != d.config().renko_box || old.kagi_pct != d.config().kagi_pct)
+        attach_studies();
+    update_badges();
+    if (old.to_json() != d.config().to_json()) set_dirty(true);
+    Q_EMIT state_changed();
+}
+
+void ChartWindow::context_menu(QPoint pos, const QString& what) {
+    QMenu m(this);
+    // Latest bar, zoom 1, bars in the centre 75% of the price axis (End does the same).
+    m.addAction("Reset Axis\tEnd", [this] { view_->reset_axes(); });
+    m.addSeparator();
+    if (what.startsWith("drawing:")) {
+        const QString uid = what.mid(8);
+        QString from;
+        for (const auto& d : view_->drawings())
+            if (d.uid == uid) from = d.layer;
+        m.addAction("Edit drawing…", [this, uid] { edit_drawing(uid); });
+        m.addAction("Duplicate drawing", [this, uid] { duplicate_drawing(uid); });
+        auto* mv = m.addMenu("Move to layer");
+        for (const auto& l : model_)
+            if (l.kind == chart::LayerKind::Drawings && l.id != from) mv->addAction(l.name, [this, uid, id = l.id] { move_drawing_to_layer(uid, id); });
+        if (!mv->isEmpty()) mv->addSeparator();
+        mv->addAction("New layer…", [this, uid] { move_drawing_to_layer(uid, QString()); });
+        m.addAction("Delete drawing", [this, uid] { delete_drawing(uid); });
+        m.addSeparator();
+    }
+    m.addAction("Add indicator…", [this] {
+        IndicatorCatalogDialog d(ctx_, this);
+        if (d.exec() == QDialog::Accepted && !d.selected().isEmpty()) add_indicator(d.selected());
+    });
+    m.addAction("Add trigger…", [this] { add_trigger(); });
+    m.addAction("Layer manager", [this] { layers_btn_->setChecked(!layers_btn_->isChecked()); });
+    if (in_.valid()) m.addAction("Save setup for " + in_.symbol(), [this] { save_symbol_setup(); });
+    m.addSeparator();
+    m.addAction("Go to date… (Ctrl+G)", [this] {
+        QDateTime dt = QDateTime::currentDateTime().addDays(-30);
+        bool ok = false;
+        const QString s = QInputDialog::getText(this, "Go to date", "Date (yyyy-MM-dd)", QLineEdit::Normal, dt.date().toString(Qt::ISODate), &ok);
+        if (ok) go_to_time(QDateTime(QDate::fromString(s, Qt::ISODate), QTime(12, 0)).toMSecsSinceEpoch());
+    });
+    m.addAction("Chart settings…", [this] { chart_settings(); });
+    m.addAction("Reload data", [this] {
+        if (series_open_) ctx_.history->reload(open_key_);
+    });
+    m.exec(pos);
+}
+
+// ---------------------------------------------------------------- workspace state
+QJsonObject ChartWindow::state() const {
+    QJsonObject active;
+    for (auto it = active_.begin(); it != active_.end(); ++it) active[chart::layer_kind_name(chart::LayerKind(it.key()))] = it.value();
+    return QJsonObject{{"id", id_},
+                       {"symbol", in_.valid() ? in_.symbol() : QString()},
+                       {"interval", interval_name(iv_)},
+                       {"session", session_ == SessionMode::Extended ? "extended" : "regular"},
+                       {"adjust", int(adjust_)},
+                       {"currency", currency_ == CurrencyMode::Base ? "base" : "actual"},
+                       {"chart", view_->config().to_json()},
+                       {"layers", layers_json(true)},  // the window's layers, drawings included
+                       {"active", active},
+                       {"dirty", dirty_},
+                       {"view", view_->view_state()},
+                       {"link", link_},
+                       {"layers_panel", layers_btn_->isChecked()}};
+}
+
+void ChartWindow::restore(const QJsonObject& o) {
+    view_->set_config(chart::ChartConfig::from_json(o["chart"].toObject()));
+    type_btn_->setText(chart::chart_type_name(view_->config().type));
+    iv_ = interval_from(o["interval"].toString()).value_or(Interval::D1);
+    if (intraday_locked() && interval_intraday(iv_)) iv_ = Interval::D1;  // saved on a plan with intraday
+    interval_->blockSignals(true);
+    interval_->setCurrentIndex(interval_->findData(int(iv_)));
+    interval_->blockSignals(false);
+    session_ = o["session"].toString() == "extended" ? SessionMode::Extended : SessionMode::Regular;
+    session_btn_->blockSignals(true);
+    session_btn_->setChecked(session_ == SessionMode::Extended);
+    session_btn_->setText(session_ == SessionMode::Extended ? "ETH" : "RTH");
+    session_btn_->setEnabled(interval_intraday(iv_) && !intraday_locked());
+    session_btn_->blockSignals(false);
+    adjust_ = AdjustMode(std::clamp(o["adjust"].toInt(), 0, 2));
+    currency_ = o["currency"].toString() == "base" ? CurrencyMode::Base : CurrencyMode::Actual;
+    currency_btn_->blockSignals(true);
+    currency_btn_->setChecked(currency_ == CurrencyMode::Base);
+    currency_btn_->setText(currency_ == CurrencyMode::Base ? "Base " + ctx_.fx->base_currency() : "Actual");
+    currency_btn_->blockSignals(false);
+    set_link_group(o["link"].toInt());
+    detach_studies();
+    if (o.contains("layers")) {
+        load_layers_json(o["layers"].toArray());
+        active_.clear();
+        const auto act = o["active"].toObject();
+        for (auto it = act.begin(); it != act.end(); ++it)
+            if (const auto* l = layer(it.value().toString())) active_[int(l->kind)] = l->id;
+    }
+    apply_layers(false);
+    view_->restore_view_state(o["view"].toObject());
+    layers_btn_->setChecked(o["layers_panel"].toBool(false));
+    undo_.clear();
+    redo_.clear();
+    if (auto in = ctx_.master->resolve(o["symbol"].toString())) {
+        in_ = Instrument{};
+        set_instrument(*in, false);  // a restored window keeps its own layers
+    }
+    set_dirty(o["dirty"].toBool(false));
+}
+
+}  // namespace swa::ui

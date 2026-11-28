@@ -1,0 +1,258 @@
+// SPDX-License-Identifier: Apache-2.0
+// swa_chart: the chart window's QPainter view (design §9). All layers share the X scale; layers in
+// one pane share its right-hand Y scale (drawings use the main pane's). Renders from snapshots only
+// (never touches studies). layers() is the flattened render list that the window maintains.
+#pragma once
+
+#include <QElapsedTimer>
+#include <QImage>
+#include <QPointer>
+#include <QTimer>
+#include <QWidget>
+
+#include <functional>
+#include <optional>
+
+#include <trading/chart/chart.hpp>
+
+#include "base/types.hpp"
+#include "chart/chart_types.hpp"
+
+namespace swa::chart {
+
+struct Theme {
+    QColor bg{19, 23, 34}, grid{42, 46, 57}, text{178, 181, 190}, axis_bg{19, 23, 34}, crosshair{120, 123, 134},
+        border{54, 58, 69}, label_bg{54, 60, 78}, accent{41, 98, 255};
+    bool dark{true};
+    static Theme dark_theme();
+    static Theme light_theme();
+};
+
+struct StudyView {
+    const trading::chart::OutputModel* model{nullptr};
+    const trading::chart::StudyDescriptor* desc{nullptr};
+    QStringList notices;
+    QString error;
+    bool suspended{false};
+    bool running{false};
+};
+
+struct TriggerHit {
+    QString layer;
+    int index{0};
+    Millis time{0};
+    QString message;
+};
+
+class ChartView : public QWidget {
+    Q_OBJECT
+public:
+    explicit ChartView(QWidget* parent = nullptr);
+
+    using StudyLookup = std::function<StudyView(const QString& layer)>;
+    void set_study_lookup(StudyLookup f) { lookup_ = std::move(f); }
+    void set_theme(const Theme& t);
+    void set_series(BarSeriesPtr s, bool keep_view = true);
+    BarSeriesPtr series() const { return series_; }
+    const QVector<BarRec>& display_bars() const { return bars_; }
+    void set_config(const ChartConfig& c);
+    const ChartConfig& config() const { return cfg_; }
+    void set_header(const QString& title, const QString& currency_label, Interval iv, int decimals);
+    void set_badges(const QStringList& b);
+    // Shown instead of "No data in the store yet" when the window knows why there is no data.
+    void set_empty_hint(const QString& hint) {
+        if (hint == empty_hint_) return;
+        empty_hint_ = hint;
+        invalidate();
+    }
+    QString empty_hint() const { return empty_hint_; }
+    QVector<LayerState>& layers() { return layers_; }
+    void layers_changed();
+    QVector<Drawing>& drawings() { return drawings_; }
+    void drawings_changed();
+    void set_drawings_read_only(bool ro, const QString& reason);
+    // Drawings layer that receives new drawings (the window keeps it current).
+    void set_drawing_target(const QString& layer_id) { drawing_target_ = layer_id; }
+    // Base-currency mode: converts a quoted price at time t to the displayed domain (NaN = no rate).
+    void set_price_converter(std::function<double(Millis t, double price)> f) { convert_ = std::move(f); }
+    void set_tool(DrawTool t);
+    DrawTool tool() const { return tool_; }
+    void set_magnet(bool on) { magnet_ = on; }
+    void scroll_to_latest();
+    // Reset Axis: the latest bar at the right, the default bar spacing (zoom 1), every pane back to
+    // auto-scale, and the main pane scaled so the visible bars fill its centre 75%.
+    void reset_axes();
+    static constexpr double kDefaultSpacing = 8.0;
+    static constexpr double kResetFit = 0.75;
+    void go_to_time(Millis t);
+    void zoom(double factor, double anchor_x = -1);
+    void invalidate();
+    QJsonObject view_state() const;
+    void restore_view_state(const QJsonObject& o);
+    int pane_for_new_layer();
+    void remove_unused_panes();
+    QVector<int> pane_ids() const;
+    double renko_box() const { return renko_box_; }
+    // Trigger evaluation results (for the Trigger Events panel).
+    QVector<TriggerHit> trigger_hits(const QString& layer_id);
+    // Render-command log (tests assert on it rather than on pixels; NTF §11.1).
+    void set_render_log(bool on) { log_enabled_ = on; }
+    QStringList render_log() const { return log_; }
+    QPair<int, int> visible_range() const;
+    QString selected_drawing() const { return selected_; }
+    void select_drawing(const QString& uid);
+    bool y_auto(int pane) const;
+    double bar_spacing() const { return spacing_; }
+    // An indicator's main input values for its legend, as commercial apps show them after the name
+    // (e.g. "14 close" for an EMA): numbers, sources and option choices outside style-like groups.
+    static QString input_summary(const trading::chart::StudyDescriptor& desc, const QJsonObject& inputs);
+    // Legend hit areas, for tests and the window: the item under a point, and which part.
+    enum class LegendPart { None, Text, Eye, Settings, Remove };
+    QPair<QString, LegendPart> legend_at(const QPoint& p) const;
+
+Q_SIGNALS:
+    // Indicator legend and plots: double-click the legend or a plotted line, or click the gear,
+    // to edit settings; the eye shows/hides the indicator; the cross removes it.
+    void item_settings_requested(QString item_id);
+    void item_visibility_toggled(QString item_id);
+    void item_remove_requested(QString item_id);
+    void needs_backfill();
+    void drawing_created(swa::chart::Drawing d);
+    void drawing_modified(swa::chart::Drawing d, swa::chart::Drawing before);
+    void drawing_deleted(QString uid);
+    void drawing_edit_requested(QString uid);
+    void tool_finished();
+    void context_menu(QPoint global_pos, QString layer_id);
+    void crosshair_moved(int index, Millis time);
+    void view_changed();
+
+protected:
+    void paintEvent(QPaintEvent*) override;
+    void resizeEvent(QResizeEvent*) override;
+    void mousePressEvent(QMouseEvent*) override;
+    void mouseMoveEvent(QMouseEvent*) override;
+    void mouseReleaseEvent(QMouseEvent*) override;
+    void mouseDoubleClickEvent(QMouseEvent*) override;
+    void wheelEvent(QWheelEvent*) override;
+    void keyPressEvent(QKeyEvent*) override;
+    void leaveEvent(QEvent*) override;
+    void contextMenuEvent(QContextMenuEvent*) override;
+
+private:
+    struct Pane {
+        int id{0};
+        double weight{1.0};
+        bool auto_scale{true};
+        double fit{0};  // auto-scale: share of the pane the data fills (0 = default 8% margins)
+        bool log{false};
+        double min{0}, max{1};
+        bool fixed{false};
+        double fixed_min{0}, fixed_max{100};
+        QRect plot;  // computed
+        QRect axis;
+        double vmin{0}, vmax{1};  // effective range used for drawing
+    };
+    // geometry & mapping
+    void layout_panes();
+    Pane* pane(int id);
+    const Pane* pane(int id) const;
+    Pane* pane_at(const QPoint& p);
+    double x_of(double index) const;
+    double index_at(double x) const;
+    double index_of_time(Millis t) const;
+    Millis time_of_index(double index) const;
+    double x_of_time(Millis t) const;
+    Millis time_at(double x) const;
+    double y_of(const Pane& p, double v) const;
+    double value_at(const Pane& p, double y) const;
+    void compute_ranges();
+    void rebuild_display();
+    // rendering
+    void render(QPainter& p);
+    void render_grid(QPainter& p, const Pane& pane);
+    void render_chart_layer(QPainter& p, const Pane& pane, const LayerState& l);
+    void render_volume_layer(QPainter& p, const Pane& pane, const LayerState& l);
+    void render_indicator_layer(QPainter& p, const Pane& pane, const LayerState& l, int study_pane);
+    void render_trigger_layer(QPainter& p, const Pane& pane, const LayerState& l);
+    void render_drawings_layer(QPainter& p, const Pane& pane, const LayerState& l);
+    // Fill items: an indicator-layer entry whose config holds {"fill": {centre, outlier, above, below}}.
+    static bool is_fill(const LayerState& l);
+    bool chart_visible() const;  // the chart layer is shown (it may be hidden; its axis still applies)
+    struct LineRef {
+        const std::vector<double>* values{nullptr};
+        double level{0};
+        bool is_level{false};
+        int offset{0};
+        double at(int display_index) const;  // NaN when missing
+    };
+    std::optional<LineRef> line_ref(const QJsonObject& ref) const;
+    void render_fill_item(QPainter& p, const Pane& pane, const LayerState& f);
+    void render_y_axis(QPainter& p, const Pane& pane);
+    void render_x_axis(QPainter& p);
+    void render_overlay(QPainter& p);
+    void render_drawing(QPainter& p, const Pane& pane, const Drawing& d, bool selected);
+    QVector<QPointF> drawing_points(const Pane& pane, const Drawing& d) const;
+    // data helpers
+    double source_value(const BarRec& b) const;
+    QVector<double> operand_values(const Operand& op) const;
+    void trigger_marks(const LayerState& l, QVector<char>& marks, QVector<char>& holds);
+    std::optional<int> study_pane_for(const LayerState& l) const;
+    // interaction helpers
+    QString hit_drawing(const QPoint& p, int* handle) const;
+    QString hit_indicator_plot(const QPoint& p) const;  // an indicator whose plotted line passes near p
+    struct LegendRow {
+        QString item;
+        QRect text, eye, gear, close;
+    };
+    QVector<LegendRow> legend_rows_;  // filled while painting the overlay
+    Anchor anchor_at(const QPoint& p, bool snap) const;
+    void push_log(const QString& s);
+
+    StudyLookup lookup_;
+    Theme theme_ = Theme::dark_theme();
+    BarSeriesPtr series_;
+    QVector<BarRec> bars_;     // display bars (after chart-type transform)
+    QVector<Millis> times_;    // bar open times of display bars
+    bool time_axis_{true};
+    double renko_box_{0};
+    ChartConfig cfg_;
+    QString title_, currency_label_;
+    Interval interval_{Interval::D1};
+    int decimals_{2};
+    QStringList badges_;
+    QString empty_hint_;
+    QVector<LayerState> layers_;
+    QVector<Drawing> drawings_;
+    QString drawing_target_;
+    bool drawings_ro_{false};
+    QString drawings_ro_reason_;
+    std::function<double(Millis, double)> convert_;
+    QVector<Pane> panes_;
+    QHash<QString, int> layer_pane_;  // "layer:study_pane" -> window pane id
+    double spacing_{kDefaultSpacing};
+    double right_offset_{5.0};  // in bars
+    int axis_w_{72}, xaxis_h_{24};
+    // interaction
+    DrawTool tool_{DrawTool::None};
+    bool magnet_{true};
+    QVector<Anchor> pending_;
+    QPoint mouse_{-1, -1};
+    bool mouse_in_{false};
+    enum class Drag { None, Pan, YAxis, XAxis, Separator, MoveDrawing, Handle } drag_{Drag::None};
+    QPoint press_pos_;
+    double press_offset_{0}, press_spacing_{0};
+    int drag_pane_{0};
+    double press_min_{0}, press_max_{0};
+    static constexpr int kVerticalPanThreshold = 8;  // px of vertical drag before a pane leaves auto-scale
+    int sep_index_{-1};
+    QString selected_;
+    int handle_{-1};
+    Drawing drag_orig_;
+    QImage cache_;
+    bool cache_valid_{false};
+    bool log_enabled_{false};
+    QStringList log_;
+    QElapsedTimer backfill_timer_;
+};
+
+}  // namespace swa::chart

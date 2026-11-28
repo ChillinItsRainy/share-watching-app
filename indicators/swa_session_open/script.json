@@ -1,0 +1,8 @@
+{
+  "id": "swa.session_open",
+  "version": 1,
+  "name": "Session open levels",
+  "profile": "indicator",
+  "builtin": true,
+  "target": "swa_session_open"
+}

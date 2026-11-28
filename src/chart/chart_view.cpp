@@ -1,0 +1,2208 @@
+// SPDX-License-Identifier: Apache-2.0
+#include "chart/chart_view.hpp"
+
+#include <QContextMenuEvent>
+#include <QDateTime>
+#include <QTimeZone>
+#include <QFontMetrics>
+#include <QKeyEvent>
+#include <QMouseEvent>
+#include <QPainter>
+#include <QPainterPath>
+#include <QTimeZone>
+#include <QToolTip>
+#include <QWheelEvent>
+
+#include <algorithm>
+#include <cmath>
+
+#include "history/transforms.hpp"
+
+namespace swa::chart {
+
+namespace tc = trading::chart;
+
+Theme Theme::dark_theme() { return Theme{}; }
+Theme Theme::light_theme() {
+    Theme t;
+    t.bg = QColor(255, 255, 255);
+    t.grid = QColor(240, 243, 250);
+    t.text = QColor(19, 23, 34);
+    t.axis_bg = QColor(255, 255, 255);
+    t.crosshair = QColor(149, 152, 161);
+    t.border = QColor(224, 227, 235);
+    t.label_bg = QColor(19, 23, 34);
+    t.dark = false;
+    return t;
+}
+
+namespace {
+QColor qc(const trading::Color& c) { return QColor(c.r, c.g, c.b, c.a); }
+QColor qc_packed(std::uint32_t p) { return qc(trading::Color::from_packed(p)); }
+
+Qt::PenStyle pen_style(int s) { return s == 1 ? Qt::DashLine : s == 2 ? Qt::DotLine : Qt::SolidLine; }
+Qt::PenStyle ntf_pen(std::uint32_t s) { return s == 2 ? Qt::DashLine : s == 3 ? Qt::DotLine : Qt::SolidLine; }
+
+double nice_step(double range, int target) {
+    if (!(range > 0)) return 1;
+    const double raw = range / std::max(1, target);
+    const double mag = std::pow(10.0, std::floor(std::log10(raw)));
+    const double r = raw / mag;
+    const double n = r < 1.5 ? 1 : r < 3 ? 2 : r < 7 ? 5 : 10;
+    return n * mag;
+}
+
+void draw_marker(QPainter& p, const QString& shape, QPointF c, double s, const QColor& col) {
+    p.setPen(QPen(col, 1.2));
+    p.setBrush(col);
+    QPolygonF poly;
+    if (shape == "triangle_up" || shape == "arrow_up" || shape == "label_up") {
+        poly << QPointF(c.x(), c.y() - s) << QPointF(c.x() - s, c.y() + s * 0.8) << QPointF(c.x() + s, c.y() + s * 0.8);
+        p.drawPolygon(poly);
+    } else if (shape == "triangle_down" || shape == "arrow_down" || shape == "label_down") {
+        poly << QPointF(c.x(), c.y() + s) << QPointF(c.x() - s, c.y() - s * 0.8) << QPointF(c.x() + s, c.y() - s * 0.8);
+        p.drawPolygon(poly);
+    } else if (shape == "square") {
+        p.drawRect(QRectF(c.x() - s * 0.8, c.y() - s * 0.8, s * 1.6, s * 1.6));
+    } else if (shape == "diamond") {
+        poly << QPointF(c.x(), c.y() - s) << QPointF(c.x() + s, c.y()) << QPointF(c.x(), c.y() + s) << QPointF(c.x() - s, c.y());
+        p.drawPolygon(poly);
+    } else if (shape == "cross" || shape == "xcross") {
+        p.setBrush(Qt::NoBrush);
+        p.setPen(QPen(col, 2));
+        if (shape == "cross") {
+            p.drawLine(QPointF(c.x() - s, c.y()), QPointF(c.x() + s, c.y()));
+            p.drawLine(QPointF(c.x(), c.y() - s), QPointF(c.x(), c.y() + s));
+        } else {
+            p.drawLine(QPointF(c.x() - s, c.y() - s), QPointF(c.x() + s, c.y() + s));
+            p.drawLine(QPointF(c.x() - s, c.y() + s), QPointF(c.x() + s, c.y() - s));
+        }
+    } else if (shape == "flag") {
+        p.drawLine(QPointF(c.x(), c.y() + s), QPointF(c.x(), c.y() - s));
+        poly << QPointF(c.x(), c.y() - s) << QPointF(c.x() + s * 1.4, c.y() - s * 0.5) << QPointF(c.x(), c.y());
+        p.drawPolygon(poly);
+    } else {
+        p.drawEllipse(c, s * 0.8, s * 0.8);
+    }
+}
+
+QString fmt_time(Millis t, Interval iv, bool detailed) {
+    const QDateTime d = QDateTime::fromMSecsSinceEpoch(t, QTimeZone::systemTimeZone());
+    if (!interval_intraday(iv)) return d.toString(detailed ? "ddd dd MMM yyyy" : "dd MMM yy");
+    return d.toString(detailed ? "ddd dd MMM yy HH:mm" : "HH:mm");
+}
+}  // namespace
+
+ChartView::ChartView(QWidget* parent) : QWidget(parent) {
+    setMouseTracking(true);
+    setFocusPolicy(Qt::StrongFocus);
+    setAttribute(Qt::WA_OpaquePaintEvent);
+    setMinimumSize(320, 220);
+    panes_.push_back(Pane{0, 3.0});
+    backfill_timer_.start();
+}
+
+void ChartView::set_theme(const Theme& t) {
+    theme_ = t;
+    invalidate();
+}
+
+void ChartView::invalidate() {
+    cache_valid_ = false;
+    update();
+}
+
+void ChartView::push_log(const QString& s) {
+    if (log_enabled_) log_ << s;
+}
+
+void ChartView::set_series(BarSeriesPtr s, bool keep_view) {
+    const int old_n = bars_.size();
+    const Millis old_last = bars_.isEmpty() ? 0 : bars_.back().t;
+    series_ = std::move(s);
+    rebuild_display();
+    // Keep the right edge anchored on the newest bar when bars are appended; keep the view on
+    // a backfill that prepends older bars.
+    if (!keep_view || old_n == 0) right_offset_ = 5.0;
+    (void)old_last;
+    invalidate();
+}
+
+void ChartView::rebuild_display() {
+    bars_.clear();
+    times_.clear();
+    if (!series_) return;
+    QVector<BarRec> src;
+    src.reserve(series_->count());
+    for (int i = 0; i < series_->count(); ++i) src.push_back(series_->at(i));
+    time_axis_ = time_aligned(cfg_.type);
+    switch (cfg_.type) {
+        case ChartType::HeikinAshi: bars_ = history::heikin_ashi(src); break;
+        case ChartType::Renko: {
+            history::RenkoOptions o;
+            o.box = cfg_.renko_box;
+            o.atr_length = cfg_.renko_atr;
+            o.use_high_low = cfg_.renko_high_low;
+            bars_ = history::renko(src, o, &renko_box_);
+            break;
+        }
+        case ChartType::Kagi: {
+            history::KagiOptions o;
+            o.reversal = cfg_.kagi_amount;
+            o.reversal_pct = cfg_.kagi_pct;
+            bars_ = history::kagi(src, o);
+            break;
+        }
+        default: bars_ = std::move(src);
+    }
+    times_.reserve(bars_.size());
+    for (const auto& b : bars_) {
+        // Renko/Kagi: brick times, made strictly increasing so that a time maps to exactly one brick
+        // (several bricks can come from one bar). Drawings and the time axis rely on this.
+        Millis t = time_axis_ ? b.t : b.t_end;
+        if (!time_axis_ && !times_.isEmpty()) t = std::max(t, times_.back() + 1);
+        times_.push_back(t);
+    }
+}
+
+void ChartView::set_config(const ChartConfig& c) {
+    const bool rebuild = c.type != cfg_.type || c.renko_box != cfg_.renko_box || c.renko_atr != cfg_.renko_atr ||
+                         c.renko_high_low != cfg_.renko_high_low || c.kagi_pct != cfg_.kagi_pct || c.kagi_amount != cfg_.kagi_amount;
+    cfg_ = c;
+    if (rebuild) {
+        rebuild_display();
+        right_offset_ = 5.0;
+    }
+    invalidate();
+}
+
+void ChartView::set_header(const QString& title, const QString& currency_label, Interval iv, int decimals) {
+    title_ = title;
+    currency_label_ = currency_label;
+    interval_ = iv;
+    decimals_ = decimals;
+    invalidate();
+}
+
+void ChartView::set_badges(const QStringList& b) {
+    badges_ = b;
+    update();
+}
+
+void ChartView::layers_changed() {
+    // Make sure every pane referenced by a layer exists; drop unused sub-panes.
+    for (const auto& l : layers_) {
+        if (l.pane != 0 && !pane(l.pane)) panes_.push_back(Pane{l.pane, 1.0});
+    }
+    remove_unused_panes();
+    invalidate();
+}
+
+void ChartView::drawings_changed() { invalidate(); }
+
+void ChartView::set_drawings_read_only(bool ro, const QString& reason) {
+    drawings_ro_ = ro;
+    drawings_ro_reason_ = reason;
+    if (ro) {
+        tool_ = DrawTool::None;
+        pending_.clear();
+    }
+    update();
+}
+
+void ChartView::set_tool(DrawTool t) {
+    if (drawings_ro_ && t != DrawTool::None) {
+        QToolTip::showText(mapToGlobal(QPoint(width() / 2, 40)), drawings_ro_reason_, this);
+        return;
+    }
+    tool_ = t;
+    pending_.clear();
+    setCursor(t == DrawTool::None ? Qt::ArrowCursor : Qt::CrossCursor);
+    update();
+}
+
+void ChartView::select_drawing(const QString& uid) {
+    selected_ = uid;
+    invalidate();
+}
+
+int ChartView::pane_for_new_layer() {
+    int id = 1;
+    for (const auto& p : panes_) id = std::max(id, p.id + 1);
+    panes_.push_back(Pane{id, 1.0});
+    invalidate();
+    return id;
+}
+
+void ChartView::remove_unused_panes() {
+    QSet<int> used = {0};
+    for (const auto& l : layers_) used.insert(l.pane);
+    panes_.erase(std::remove_if(panes_.begin(), panes_.end(), [&](const Pane& p) { return !used.contains(p.id); }), panes_.end());
+}
+
+QVector<int> ChartView::pane_ids() const {
+    QVector<int> out;
+    for (const auto& p : panes_) out << p.id;
+    return out;
+}
+
+bool ChartView::y_auto(int id) const {
+    const auto* p = pane(id);
+    return p ? p->auto_scale : true;
+}
+
+ChartView::Pane* ChartView::pane(int id) {
+    for (auto& p : panes_)
+        if (p.id == id) return &p;
+    return nullptr;
+}
+const ChartView::Pane* ChartView::pane(int id) const {
+    for (const auto& p : panes_)
+        if (p.id == id) return &p;
+    return nullptr;
+}
+
+ChartView::Pane* ChartView::pane_at(const QPoint& pt) {
+    for (auto& p : panes_)
+        if (pt.y() >= p.plot.top() && pt.y() <= p.plot.bottom()) return &p;
+    return nullptr;
+}
+
+void ChartView::layout_panes() {
+    const int top = 0, bottom = height() - xaxis_h_;
+    const int plot_w = width() - axis_w_;
+    double total = 0;
+    for (const auto& p : panes_) total += p.weight;
+    double y = top;
+    for (auto& p : panes_) {
+        const double h = (bottom - top) * p.weight / std::max(1e-9, total);
+        p.plot = QRect(0, int(std::round(y)), plot_w, int(std::round(h)) - (p.id == panes_.back().id ? 0 : 1));
+        p.axis = QRect(plot_w, p.plot.top(), axis_w_, p.plot.height());
+        y += h;
+    }
+}
+
+double ChartView::x_of(double index) const {
+    const double right = width() - axis_w_;
+    const int n = bars_.size();
+    return right - (right_offset_ + (n - 1 - index)) * spacing_ - spacing_ / 2.0;
+}
+
+double ChartView::index_at(double x) const {
+    const double right = width() - axis_w_;
+    const int n = bars_.size();
+    return n - 1 - ((right - x - spacing_ / 2.0) / spacing_ - right_offset_);
+}
+
+double ChartView::index_of_time(Millis t) const {
+    if (times_.isEmpty()) return NAN;
+    const qint64 nominal = std::max<qint64>(60000, interval_nominal_ms(interval_));
+    if (t <= times_.front()) return -double(times_.front() - t) / nominal;
+    if (t >= times_.back()) {
+        // Future: extrapolate with the nominal interval (intraday) or business days (daily).
+        double bars_ahead = double(t - times_.back()) / nominal;
+        if (interval_ == Interval::D1) bars_ahead *= 5.0 / 7.0;
+        return times_.size() - 1 + bars_ahead;
+    }
+    auto it = std::upper_bound(times_.begin(), times_.end(), t);
+    const int i = int(it - times_.begin()) - 1;
+    const Millis a = times_[i], b = times_[i + 1];
+    return i + (b > a ? double(t - a) / double(b - a) : 0.0);
+}
+
+Millis ChartView::time_of_index(double idx) const {
+    if (times_.isEmpty()) return 0;
+    const qint64 nominal = std::max<qint64>(60000, interval_nominal_ms(interval_));
+    if (idx <= 0) return times_.front() + qint64(idx * nominal);
+    if (idx >= times_.size() - 1) {
+        double ahead = idx - (times_.size() - 1);
+        if (interval_ == Interval::D1) ahead *= 7.0 / 5.0;
+        return times_.back() + qint64(ahead * nominal);
+    }
+    const int i = int(std::floor(idx));
+    const double f = idx - i;
+    return times_[i] + qint64(std::llround(f * double(times_[i + 1] - times_[i])));
+}
+
+double ChartView::x_of_time(Millis t) const {
+    const double i = index_of_time(t);
+    return std::isfinite(i) ? x_of(i) : NAN;
+}
+
+Millis ChartView::time_at(double x) const { return time_of_index(index_at(x)); }
+
+double ChartView::y_of(const Pane& p, double v) const {
+    const double lo = p.vmin, hi = p.vmax;
+    if (p.log && lo > 0 && hi > 0 && v > 0) {
+        const double a = std::log(lo), b = std::log(hi);
+        return p.plot.bottom() - (std::log(v) - a) / (b - a) * p.plot.height();
+    }
+    return p.plot.bottom() - (v - lo) / std::max(1e-12, hi - lo) * p.plot.height();
+}
+
+double ChartView::value_at(const Pane& p, double y) const {
+    const double frac = (p.plot.bottom() - y) / std::max(1, p.plot.height());
+    if (p.log && p.vmin > 0 && p.vmax > 0) {
+        const double a = std::log(p.vmin), b = std::log(p.vmax);
+        return std::exp(a + frac * (b - a));
+    }
+    return p.vmin + frac * (p.vmax - p.vmin);
+}
+
+QPair<int, int> ChartView::visible_range() const {
+    const int n = bars_.size();
+    const int a = std::max(0, int(std::floor(index_at(0))) - 1);
+    const int b = std::min(n - 1, int(std::ceil(index_at(width() - axis_w_))) + 1);
+    return {a, b};
+}
+
+double ChartView::source_value(const BarRec& b) const {
+    const QString& s = cfg_.line_source;
+    if (s == "open") return b.o;
+    if (s == "high") return b.h;
+    if (s == "low") return b.l;
+    if (s == "hl2") return (b.h + b.l) / 2;
+    if (s == "hlc3") return (b.h + b.l + b.c) / 3;
+    if (s == "ohlc4") return (b.o + b.h + b.l + b.c) / 4;
+    return b.c;
+}
+
+std::optional<int> ChartView::study_pane_for(const LayerState& l) const {
+    if (l.kind != LayerKind::Indicator) return std::nullopt;
+    return l.pane;
+}
+
+void ChartView::compute_ranges() {
+    const auto [a, b] = visible_range();
+    for (auto& p : panes_) {
+        if (!p.auto_scale) {
+            p.vmin = p.min;
+            p.vmax = p.max;
+            continue;
+        }
+        double lo = INFINITY, hi = -INFINITY;
+        bool fixed = false;
+        double fmin = 0, fmax = 0;
+        // Hiding layers never breaks the axes. The chart layer defines the main pane's price axis
+        // whether or not it is shown, so drawings and indicators stay where they were when it is
+        // hidden. Hidden indicators do not scale their pane unless every layer there is hidden.
+        auto scan = [&](bool include_hidden) {
+        for (const auto& l : layers_) {
+            if (l.pane != p.id) continue;
+            if (!l.visible && !include_hidden && l.kind != LayerKind::Chart) continue;
+            if (l.kind == LayerKind::Chart && p.id == 0) {
+                const bool line = cfg_.type == ChartType::Line || cfg_.type == ChartType::SteppedLine;
+                for (int i = a; i <= b && i < bars_.size(); ++i) {
+                    const auto& x = bars_[i];
+                    if (line) {
+                        const double v = source_value(x);
+                        lo = std::min(lo, v);
+                        hi = std::max(hi, v);
+                    } else {
+                        lo = std::min(lo, x.l);
+                        hi = std::max(hi, x.h);
+                    }
+                }
+            } else if (l.kind == LayerKind::Indicator && lookup_) {
+                const StudyView sv = lookup_(l.id);
+                if (!sv.model || !sv.desc) continue;
+                for (const auto& pd : sv.desc->panes) {
+                    const int wp = l.pane;
+                    if (wp == p.id && pd.fixed_min.has_value() && pd.fixed_max.has_value() && p.id != 0) {
+                        fixed = true;
+                        fmin = pd.fixed_min.value();
+                        fmax = pd.fixed_max.value();
+                    }
+                }
+                for (const auto& pd : sv.desc->plots) {
+                    if (pd.is_level) {
+                        if (p.id != 0) {
+                            lo = std::min(lo, pd.level);
+                            hi = std::max(hi, pd.level);
+                        }
+                        continue;
+                    }
+                    if (pd.style == tc::PlotStyle::Shapes || pd.style == tc::PlotStyle::Characters) continue;
+                    // Hidden plots (switched off in the script or the Style tab) do not scale the pane.
+                    const auto so = l.style["plots"].toObject()[QString::number(pd.id.value())].toObject();
+                    if (!so["visible"].toBool(pd.visible)) continue;
+                    auto it = sv.model->plots.find(pd.id.value());
+                    if (it == sv.model->plots.end()) continue;
+                    const auto& vals = it->second.values;
+                    for (int i = std::max(0, a - pd.offset); i <= b - pd.offset && i < int(vals.size()); ++i)
+                        if (std::isfinite(vals[i])) {
+                            lo = std::min(lo, vals[i]);
+                            hi = std::max(hi, vals[i]);
+                        }
+                    if (pd.style == tc::PlotStyle::Histogram || pd.style == tc::PlotStyle::Columns || pd.style == tc::PlotStyle::Area) {
+                        lo = std::min(lo, pd.histbase);
+                        hi = std::max(hi, pd.histbase);
+                    }
+                }
+            }
+        }
+        };
+        scan(false);
+        if (!fixed && !(std::isfinite(lo) && std::isfinite(hi))) scan(true);
+        if (fixed) {
+            p.vmin = fmin;
+            p.vmax = fmax;
+        } else if (std::isfinite(lo) && std::isfinite(hi)) {
+            if (hi - lo < 1e-12) {
+                const double d = std::max(std::fabs(hi) * 0.01, 1e-6);
+                lo -= d;
+                hi += d;
+            }
+            // Default 8% margins; after Reset Axis the data fills the pane's centre `fit` share.
+            const double pad = p.fit > 0 && p.fit < 1 ? (hi - lo) * (1.0 / p.fit - 1.0) / 2.0 : (hi - lo) * 0.08;
+            p.vmin = lo - pad;
+            p.vmax = hi + pad;
+            if (p.log && p.vmin <= 0) p.vmin = lo * 0.92;
+        } else {
+            p.vmin = 0;
+            p.vmax = 1;
+        }
+        p.min = p.vmin;
+        p.max = p.vmax;
+    }
+}
+
+// ================================================================ painting
+void ChartView::resizeEvent(QResizeEvent*) { cache_valid_ = false; }
+
+void ChartView::paintEvent(QPaintEvent*) {
+    const qreal dpr = devicePixelRatioF();
+    if (!cache_valid_ || cache_.size() != size() * dpr) {
+        cache_ = QImage(size() * dpr, QImage::Format_ARGB32_Premultiplied);
+        cache_.setDevicePixelRatio(dpr);
+        QPainter cp(&cache_);
+        log_.clear();
+        render(cp);
+        cache_valid_ = true;
+    }
+    QPainter p(this);
+    p.drawImage(0, 0, cache_);
+    render_overlay(p);
+}
+
+void ChartView::render(QPainter& p) {
+    p.fillRect(rect(), theme_.bg);
+    layout_panes();
+    compute_ranges();
+    p.setRenderHint(QPainter::Antialiasing, true);
+    if (bars_.isEmpty()) {
+        p.setPen(theme_.text);
+        QString msg = series_ ? (series_->notice.isEmpty() ? QString("No data in the store yet") : series_->notice) : QString("Loading…");
+        if (series_ && !series_->pending.isEmpty()) msg = "Fetching history…";
+        else if (series_ && !empty_hint_.isEmpty()) msg = empty_hint_;  // why there is no data
+        p.drawText(rect().adjusted(40, 0, -40 - axis_w_, -xaxis_h_), Qt::AlignCenter | Qt::TextWordWrap, msg);
+        for (const auto& pane : panes_) render_y_axis(p, pane);
+        render_x_axis(p);
+        return;
+    }
+    QVector<const LayerState*> order;
+    for (const auto& l : layers_) order.push_back(&l);
+    std::stable_sort(order.begin(), order.end(), [](const LayerState* a, const LayerState* b) { return a->z < b->z; });
+    for (const auto& pane : panes_) {
+        p.save();
+        p.setClipRect(pane.plot);
+        render_grid(p, pane);
+        // Fill items go under every indicator line of the pane, so they never cover a source line.
+        bool fills_drawn = false;
+        auto draw_fills = [&] {
+            if (fills_drawn) return;
+            fills_drawn = true;
+            for (const auto* f : order) {
+                if (!f->visible || !is_fill(*f) || f->pane != pane.id) continue;
+                p.setOpacity(std::clamp(f->opacity, 0.0, 1.0));
+                render_fill_item(p, pane, *f);
+                p.setOpacity(1.0);
+            }
+        };
+        for (const auto* l : order) {
+            if (!l->visible) continue;
+            const bool in_pane = l->pane == pane.id || (l->kind == LayerKind::Drawings && pane.id == 0) ||
+                                 (l->kind == LayerKind::Volume && l->pane == pane.id);
+            if (!in_pane) continue;
+            if (is_fill(*l)) continue;  // drawn by draw_fills()
+            if (l->kind == LayerKind::Indicator) draw_fills();
+            p.setOpacity(std::clamp(l->opacity, 0.0, 1.0));
+            switch (l->kind) {
+                case LayerKind::Chart: render_chart_layer(p, pane, *l); break;
+                case LayerKind::Volume: render_volume_layer(p, pane, *l); break;
+                case LayerKind::Indicator: render_indicator_layer(p, pane, *l, 0); break;
+                case LayerKind::Trigger: render_trigger_layer(p, pane, *l); break;
+                case LayerKind::Drawings: render_drawings_layer(p, pane, *l); break;
+            }
+            p.setOpacity(1.0);
+        }
+        draw_fills();  // a pane whose fills reference only levels still gets them
+        // Pending (being created) drawing.
+        if (pane.id == 0 && tool_ != DrawTool::None && !pending_.isEmpty() && mouse_in_) {
+            Drawing d;
+            d.tool = tool_;
+            d.anchors = pending_;
+            d.anchors.push_back(anchor_at(mouse_, magnet_));
+            render_drawing(p, pane, d, true);
+        }
+        p.restore();
+        render_y_axis(p, pane);
+        if (pane.id != panes_.front().id) {
+            p.setPen(theme_.border);
+            p.drawLine(0, pane.plot.top() - 1, width(), pane.plot.top() - 1);
+        }
+    }
+    render_x_axis(p);
+}
+
+bool ChartView::is_fill(const LayerState& l) { return l.kind == LayerKind::Indicator && l.config.contains("fill"); }
+
+bool ChartView::chart_visible() const {
+    for (const auto& l : layers_)
+        if (l.kind == LayerKind::Chart) return l.visible;
+    return true;
+}
+
+std::optional<ChartView::LineRef> ChartView::line_ref(const QJsonObject& ref) const {
+    // A plotted line or a level of an indicator item, from {"item": id, "plot": plot id}.
+    if (!lookup_) return std::nullopt;
+    const QString item = ref["item"].toString();
+    const auto plot = static_cast<std::uint64_t>(ref["plot"].toDouble());
+    const StudyView sv = lookup_(item);
+    if (!sv.desc || !sv.model) return std::nullopt;
+    const tc::PlotDecl* pd = sv.desc->plot(trading::PlotId(plot));
+    if (!pd) return std::nullopt;
+    LineRef r;
+    r.offset = pd->offset;
+    if (pd->is_level) {
+        r.level = pd->level;
+        r.is_level = true;
+        return r;
+    }
+    auto it = sv.model->plots.find(plot);
+    if (it == sv.model->plots.end()) return std::nullopt;
+    r.values = &it->second.values;
+    return r;
+}
+
+double ChartView::LineRef::at(int display_index) const {
+    if (is_level) return level;
+    const int i = display_index - offset;
+    return values && i >= 0 && i < int(values->size()) ? (*values)[i] : NAN;
+}
+
+void ChartView::render_fill_item(QPainter& p, const Pane& pane, const LayerState& f) {
+    // Between a centre line and an outlier line: one colour where the outlier is above the centre,
+    // another where it is below. Runs split exactly at crossings, so the two colours meet cleanly.
+    const QJsonObject cfg = f.config["fill"].toObject();
+    const auto centre = line_ref(cfg["centre"].toObject());
+    const auto outlier = line_ref(cfg["outlier"].toObject());
+    if (!centre || !outlier) return;
+    const QColor above(cfg["above"].toString()), below(cfg["below"].toString());
+    const auto [a, b] = visible_range();
+    QPolygonF top, bottom;
+    int sign = 0;
+    auto flush = [&] {
+        if (top.size() >= 2 && sign != 0) {
+            QPolygonF poly = top;
+            for (int k = bottom.size() - 1; k >= 0; --k) poly << bottom[k];
+            p.setPen(Qt::NoPen);
+            p.setBrush(sign > 0 ? above : below);
+            p.drawPolygon(poly);
+        }
+        top.clear();
+        bottom.clear();
+        sign = 0;
+    };
+    double pc = NAN, po = NAN;
+    int prev = -1;
+    for (int j = std::max(0, a - 1); j <= b + 1; ++j) {
+        const double c = centre->at(j), o = outlier->at(j);
+        if (!std::isfinite(c) || !std::isfinite(o)) {
+            flush();
+            prev = -1;
+            continue;
+        }
+        const int s = o > c ? 1 : o < c ? -1 : 0;
+        if (prev >= 0 && sign != 0 && s != 0 && s != sign) {
+            // Crossing between prev and j: close this run at the crossing and start the next there.
+            const double d0 = po - pc, d1 = o - c;
+            const double t = d0 / (d0 - d1);
+            const double x = x_of(prev + t * (j - prev));
+            const double y = y_of(pane, pc + t * (c - pc));
+            top << QPointF(x, y);
+            bottom << QPointF(x, y);
+            flush();
+            top << QPointF(x, y);
+            bottom << QPointF(x, y);
+        }
+        if (sign == 0 && s != 0) sign = s;
+        top << QPointF(x_of(j), y_of(pane, o));
+        bottom << QPointF(x_of(j), y_of(pane, c));
+        pc = c;
+        po = o;
+        prev = j;
+    }
+    flush();
+    push_log(QString("pane %1 fill %2").arg(pane.id).arg(f.id));
+}
+
+void ChartView::render_grid(QPainter& p, const Pane& pane) {
+    p.setPen(QPen(theme_.grid, 1));
+    const double step = nice_step(pane.vmax - pane.vmin, std::max(2, pane.plot.height() / 60));
+    for (double v = std::ceil(pane.vmin / step) * step; v <= pane.vmax; v += step) {
+        const double y = y_of(pane, v);
+        p.drawLine(QPointF(pane.plot.left(), y), QPointF(pane.plot.right(), y));
+    }
+    // Vertical grid at the x-axis label positions.
+    const auto [a, b] = visible_range();
+    const int every = std::max(1, int(110 / spacing_));
+    for (int i = a; i <= b; ++i)
+        if (i % every == 0) p.drawLine(QPointF(x_of(i), pane.plot.top()), QPointF(x_of(i), pane.plot.bottom()));
+}
+
+void ChartView::render_chart_layer(QPainter& p, const Pane& pane, const LayerState&) {
+    const auto [a, b] = visible_range();
+    if (a > b) return;
+    push_log(QString("pane %1 chart %2 bars %3..%4").arg(pane.id).arg(chart_type_key(cfg_.type)).arg(a).arg(b));
+    const double w = std::max(1.0, spacing_ * 0.7);
+    const bool lod = spacing_ < 2.0 && cfg_.type != ChartType::Line && cfg_.type != ChartType::SteppedLine &&
+                     cfg_.type != ChartType::Kagi;
+    if (lod) {
+        // Level of detail: one min/max line per pixel column (design §9.4).
+        p.setRenderHint(QPainter::Antialiasing, false);
+        int col = -1;
+        double lo = 0, hi = 0;
+        bool up = true;
+        auto flush = [&] {
+            if (col < 0) return;
+            p.setPen(up ? cfg_.up : cfg_.down);
+            p.drawLine(QPointF(col, y_of(pane, hi)), QPointF(col, y_of(pane, lo)));
+        };
+        for (int i = a; i <= b; ++i) {
+            const auto& x = bars_[i];
+            const int c = int(x_of(i));
+            if (c != col) {
+                flush();
+                col = c;
+                lo = x.l;
+                hi = x.h;
+                up = x.c >= x.o;
+            } else {
+                lo = std::min(lo, x.l);
+                hi = std::max(hi, x.h);
+                up = x.c >= x.o;
+            }
+        }
+        flush();
+        p.setRenderHint(QPainter::Antialiasing, true);
+        return;
+    }
+    double max_vol = 0;
+    if (cfg_.type == ChartType::VolumeCandles)
+        for (int i = a; i <= b; ++i)
+            if (std::isfinite(bars_[i].v)) max_vol = std::max(max_vol, bars_[i].v);
+    switch (cfg_.type) {
+        case ChartType::Line:
+        case ChartType::SteppedLine: {
+            QPainterPath path;
+            bool started = false;
+            double prev_y = 0;
+            for (int i = a; i <= b; ++i) {
+                const double x = x_of(i), y = y_of(pane, source_value(bars_[i]));
+                if (!started) {
+                    path.moveTo(x, y);
+                    started = true;
+                } else if (cfg_.type == ChartType::SteppedLine) {
+                    path.lineTo(x, prev_y);
+                    path.lineTo(x, y);
+                } else {
+                    path.lineTo(x, y);
+                }
+                prev_y = y;
+            }
+            p.setPen(QPen(cfg_.line, 2));
+            p.setBrush(Qt::NoBrush);
+            p.drawPath(path);
+            break;
+        }
+        case ChartType::Kagi: {
+            for (int i = a; i <= b; ++i) {
+                const auto& k = bars_[i];
+                const bool yang = k.status & 4;
+                const QColor c = yang ? cfg_.up : cfg_.down;
+                p.setPen(QPen(c, yang ? 3.0 : 1.2));
+                const double x = x_of(i);
+                p.drawLine(QPointF(x, y_of(pane, k.o)), QPointF(x, y_of(pane, k.c)));
+                if (i + 1 <= b) p.drawLine(QPointF(x, y_of(pane, k.c)), QPointF(x_of(i + 1), y_of(pane, k.c)));
+            }
+            break;
+        }
+        default: {
+            for (int i = a; i <= b; ++i) {
+                const auto& x = bars_[i];
+                const double cx = x_of(i);
+                bool up = x.c >= x.o;
+                if (cfg_.type == ChartType::HollowCandles && i > 0) up = x.c >= bars_[i - 1].c;
+                const QColor body = up ? cfg_.up : cfg_.down;
+                const QColor wick = up ? cfg_.wick_up : cfg_.wick_down;
+                const double yo = y_of(pane, x.o), yc = y_of(pane, x.c), yh = y_of(pane, x.h), yl = y_of(pane, x.l);
+                if (cfg_.type == ChartType::Bars) {
+                    p.setPen(QPen(body, std::max(1.0, spacing_ / 8)));
+                    p.drawLine(QPointF(cx, yh), QPointF(cx, yl));
+                    p.drawLine(QPointF(cx - w / 2, yo), QPointF(cx, yo));
+                    p.drawLine(QPointF(cx, yc), QPointF(cx + w / 2, yc));
+                    continue;
+                }
+                if (cfg_.type == ChartType::Renko) {
+                    p.setPen(QPen(up ? cfg_.border_up : cfg_.border_down, 1));
+                    p.setBrush(body);
+                    p.drawRect(QRectF(cx - spacing_ * 0.45, std::min(yo, yc), spacing_ * 0.9, std::max(1.0, std::fabs(yc - yo))));
+                    continue;
+                }
+                double bw = w;
+                if (cfg_.type == ChartType::VolumeCandles) {
+                    if (std::isfinite(x.v) && max_vol > 0) bw = std::clamp(x.v / max_vol, 0.15, 1.0) * spacing_;
+                    else {
+                        p.setPen(QPen(theme_.text, 1));
+                        p.drawLine(QPointF(cx - 2, yl + 4), QPointF(cx + 2, yl + 4));  // "no volume" tick
+                    }
+                }
+                p.setPen(QPen(wick, 1));
+                p.drawLine(QPointF(cx, yh), QPointF(cx, std::min(yo, yc)));
+                p.drawLine(QPointF(cx, std::max(yo, yc)), QPointF(cx, yl));
+                const QRectF r(cx - bw / 2, std::min(yo, yc), bw, std::max(1.0, std::fabs(yc - yo)));
+                const bool hollow = cfg_.type == ChartType::HollowCandles && x.c > x.o;
+                p.setPen(QPen(up ? cfg_.border_up : cfg_.border_down, 1));
+                p.setBrush(hollow ? QBrush(Qt::NoBrush) : QBrush(body));
+                p.drawRect(r);
+            }
+        }
+    }
+    // Last-price and previous-close lines.
+    if (cfg_.last_price_line && !bars_.isEmpty()) {
+        const auto& last = bars_.back();
+        const QColor c = last.c >= last.o ? cfg_.up : cfg_.down;
+        p.setPen(QPen(c, 1, Qt::DotLine));
+        const double y = y_of(pane, last.c);
+        p.drawLine(QPointF(pane.plot.left(), y), QPointF(pane.plot.right(), y));
+    }
+    if (cfg_.prev_close_line && bars_.size() >= 2) {
+        p.setPen(QPen(theme_.crosshair, 1, Qt::DashLine));
+        const double y = y_of(pane, bars_[bars_.size() - 2].c);
+        p.drawLine(QPointF(pane.plot.left(), y), QPointF(pane.plot.right(), y));
+    }
+}
+
+void ChartView::render_volume_layer(QPainter& p, const Pane& pane, const LayerState& l) {
+    const auto [a, b] = visible_range();
+    if (a > b) return;
+    const bool own_pane = l.pane != 0;
+    QRect band = pane.plot;
+    if (!own_pane) band.setTop(pane.plot.bottom() - int(pane.plot.height() * l.style["height"].toDouble(0.2)));
+    double maxv = 0;
+    for (int i = a; i <= b; ++i)
+        if (std::isfinite(bars_[i].v)) maxv = std::max(maxv, bars_[i].v);
+    if (!(maxv > 0)) return;
+    push_log(QString("pane %1 volume %2..%3").arg(pane.id).arg(a).arg(b));
+    auto vy = [&](double v) { return band.bottom() - v / (own_pane ? std::max(maxv, pane.vmax) : maxv) * band.height() * (own_pane ? 1.0 : 0.95); };
+    const double w = std::max(1.0, spacing_ * 0.7);
+    for (int i = a; i <= b; ++i) {
+        const auto& x = bars_[i];
+        if (!std::isfinite(x.v)) continue;  // missing volume draws no bar, never zero
+        QColor c = x.c >= x.o ? cfg_.up : cfg_.down;
+        c.setAlpha(140);
+        const QRectF r(x_of(i) - w / 2, vy(x.v), w, band.bottom() - vy(x.v));
+        if (x.status == 1) {
+            p.fillRect(r, QBrush(c, Qt::BDiagPattern));  // provisional (partial volume until finalised)
+            p.setPen(QPen(c, 1));
+            p.setBrush(Qt::NoBrush);
+            p.drawRect(r);
+        } else {
+            p.fillRect(r, c);
+        }
+    }
+    // Optional volume moving average (local display aid, not an indicator layer).
+    const int ma = l.style["ma"].toInt(20);
+    if (l.style["show_ma"].toBool(true) && ma > 1) {
+        QPainterPath path;
+        bool started = false;
+        for (int i = std::max(a, ma - 1); i <= b; ++i) {
+            double s = 0;
+            bool ok = true;
+            for (int k = i - ma + 1; k <= i; ++k) {
+                if (!std::isfinite(bars_[k].v)) {
+                    ok = false;
+                    break;
+                }
+                s += bars_[k].v;
+            }
+            if (!ok) {
+                started = false;
+                continue;
+            }
+            const QPointF pt(x_of(i), vy(s / ma));
+            if (!started) {
+                path.moveTo(pt);
+                started = true;
+            } else {
+                path.lineTo(pt);
+            }
+        }
+        p.setPen(QPen(QColor(255, 152, 0, 200), 1.2));
+        p.setBrush(Qt::NoBrush);
+        p.drawPath(path);
+    }
+}
+
+void ChartView::render_indicator_layer(QPainter& p, const Pane& pane, const LayerState& l, int) {
+    if (!lookup_) return;
+    const StudyView sv = lookup_(l.id);
+    if (!sv.model || !sv.desc) return;
+    const auto& m = *sv.model;
+    const auto& d = *sv.desc;
+    const auto [a, b] = visible_range();
+    const QJsonObject overrides = l.style["plots"].toObject();
+    auto plot_visible = [&](const tc::PlotDecl& pd) {
+        const auto o = overrides[QString::number(pd.id.value())].toObject();
+        return o["visible"].toBool(pd.visible);
+    };
+    auto plot_color = [&](const tc::PlotDecl& pd) {
+        const auto o = overrides[QString::number(pd.id.value())].toObject();
+        const QColor c(o["color"].toString());
+        return c.isValid() ? c : qc(pd.color);
+    };
+    auto plot_width = [&](const tc::PlotDecl& pd) {
+        const auto o = overrides[QString::number(pd.id.value())].toObject();
+        return o["width"].toDouble(pd.line_width);
+    };
+    // Backgrounds.
+    if (!m.backgrounds.empty()) {
+        for (auto it = m.backgrounds.lower_bound(a); it != m.backgrounds.end() && it->first <= b; ++it) {
+            const double x = x_of(double(it->first));
+            p.fillRect(QRectF(x - spacing_ / 2, pane.plot.top(), spacing_, pane.plot.height()), qc_packed(it->second));
+        }
+    }
+    // Fills.
+    for (const auto& f : d.fills) {
+        const tc::PlotDecl* pa = d.plot(f.a);
+        const tc::PlotDecl* pb = f.use_level ? nullptr : d.plot(f.b);
+        if (!pa) continue;
+        QColor fc = qc(f.color);
+        p.setPen(Qt::NoPen);
+        p.setBrush(fc);
+        if (pa->is_level && (f.use_level || (pb && pb->is_level))) {
+            const double y1 = y_of(pane, pa->level), y2 = y_of(pane, f.use_level ? f.level : pb->level);
+            p.drawRect(QRectF(pane.plot.left(), std::min(y1, y2), pane.plot.width(), std::fabs(y2 - y1)));
+            continue;
+        }
+        auto values = [&](const tc::PlotDecl* pd) -> const std::vector<double>* {
+            if (!pd || pd->is_level) return nullptr;
+            auto it = m.plots.find(pd->id.value());
+            return it == m.plots.end() ? nullptr : &it->second.values;
+        };
+        const auto* va = values(pa);
+        const auto* vb = values(pb);
+        if (!va) continue;
+        const int off = pa->offset;  // a fill follows its first plot's offset
+        QPolygonF top, bottom;
+        auto flush = [&] {
+            if (top.size() >= 2) {
+                QPolygonF poly = top;
+                for (int k = bottom.size() - 1; k >= 0; --k) poly << bottom[k];
+                p.drawPolygon(poly);
+            }
+            top.clear();
+            bottom.clear();
+        };
+        for (int i = std::max(0, a - off); i <= b - off; ++i) {
+            const double x1 = i < int(va->size()) ? (*va)[i] : NAN;
+            const double x2 = f.use_level ? f.level : (pb && pb->is_level) ? pb->level : (vb && i < int(vb->size()) ? (*vb)[i] : NAN);
+            if (!std::isfinite(x1) || !std::isfinite(x2)) {
+                flush();
+                continue;
+            }
+            top << QPointF(x_of(i + off), y_of(pane, x1));
+            bottom << QPointF(x_of(i + off), y_of(pane, x2));
+        }
+        flush();
+    }
+    // Plots and levels.
+    for (const auto& pd : d.plots) {
+        if (!plot_visible(pd)) continue;
+        const QColor col = plot_color(pd);
+        const double lw = plot_width(pd);
+        if (pd.is_level) {
+            p.setPen(QPen(col, lw, ntf_pen(static_cast<std::uint32_t>(pd.line_style) + 1)));
+            const double y = y_of(pane, pd.level);
+            p.drawLine(QPointF(pane.plot.left(), y), QPointF(pane.plot.right(), y));
+            continue;
+        }
+        auto it = m.plots.find(pd.id.value());
+        if (it == m.plots.end()) continue;
+        const auto& vals = it->second.values;
+        const auto& pdat = it->second;
+        push_log(QString("pane %1 layer %2 plot %3 %4").arg(pane.id).arg(l.id).arg(pd.id.value()).arg(QString::fromStdString(std::string(tc::to_string(pd.style)))));
+        auto point_color = [&](int i) {
+            if (pdat.any_color && i < int(pdat.colors.size()) && pdat.color_present[i]) return qc_packed(pdat.colors[i]);
+            return col;
+        };
+        // A plot offset shifts the drawing by whole bars; values stay on their own bar.
+        const int off = pd.offset;
+        auto x_of = [this, off](double i) { return ChartView::x_of(i + off); };
+        const int a = std::max(0, visible_range().first - off);
+        const int last = std::min<int>(b - off, int(vals.size()) - 1);
+        switch (pd.style) {
+            case tc::PlotStyle::Line:
+            case tc::PlotStyle::StepLine:
+            case tc::PlotStyle::StepLineDiamond:
+            case tc::PlotStyle::Area: {
+                if (pdat.any_color && pd.style == tc::PlotStyle::Line) {
+                    for (int i = std::max(a, 1); i <= last; ++i) {
+                        if (!std::isfinite(vals[i]) || !std::isfinite(vals[i - 1])) continue;
+                        p.setPen(QPen(point_color(i), lw));
+                        p.drawLine(QPointF(x_of(i - 1), y_of(pane, vals[i - 1])), QPointF(x_of(i), y_of(pane, vals[i])));
+                    }
+                    break;
+                }
+                QPainterPath path;
+                bool started = false;
+                double py = 0;
+                QPolygonF area;
+                for (int i = a; i <= last; ++i) {
+                    if (!std::isfinite(vals[i])) {
+                        started = false;
+                        continue;
+                    }
+                    const double x = x_of(i), y = y_of(pane, vals[i]);
+                    if (!started) {
+                        path.moveTo(pd.style == tc::PlotStyle::Line || pd.style == tc::PlotStyle::Area ? x : x - spacing_ / 2, y);
+                        started = true;
+                    } else if (pd.style == tc::PlotStyle::Line || pd.style == tc::PlotStyle::Area) {
+                        path.lineTo(x, y);
+                    } else {
+                        path.lineTo(x - spacing_ / 2, py);
+                        path.lineTo(x - spacing_ / 2, y);
+                    }
+                    if (pd.style == tc::PlotStyle::StepLine) path.lineTo(x + spacing_ / 2, y);
+                    if (pd.style == tc::PlotStyle::Area) area << QPointF(x, y);
+                    py = y;
+                }
+                if (pd.style == tc::PlotStyle::Area && area.size() >= 2) {
+                    QPolygonF poly = area;
+                    const double yb = y_of(pane, pd.histbase);
+                    poly << QPointF(area.back().x(), yb) << QPointF(area.front().x(), yb);
+                    QColor fc = col;
+                    fc.setAlpha(50);
+                    p.setPen(Qt::NoPen);
+                    p.setBrush(fc);
+                    p.drawPolygon(poly);
+                }
+                p.setPen(QPen(col, lw));
+                p.setBrush(Qt::NoBrush);
+                p.drawPath(path);
+                break;
+            }
+            case tc::PlotStyle::Histogram:
+            case tc::PlotStyle::Columns: {
+                const double yb = y_of(pane, pd.histbase);
+                const double bw = pd.style == tc::PlotStyle::Columns ? std::max(1.0, spacing_ * 0.7) : std::max(1.0, lw);
+                for (int i = a; i <= last; ++i) {
+                    if (!std::isfinite(vals[i])) continue;
+                    const double y = y_of(pane, vals[i]);
+                    p.fillRect(QRectF(x_of(i) - bw / 2, std::min(y, yb), bw, std::max(1.0, std::fabs(yb - y))), point_color(i));
+                }
+                break;
+            }
+            case tc::PlotStyle::Circles:
+            case tc::PlotStyle::Crosses: {
+                for (int i = a; i <= last; ++i) {
+                    if (!std::isfinite(vals[i])) continue;
+                    draw_marker(p, pd.style == tc::PlotStyle::Circles ? "circle" : "cross", QPointF(x_of(i), y_of(pane, vals[i])),
+                                std::max(2.0, lw * 1.5), point_color(i));
+                }
+                break;
+            }
+            case tc::PlotStyle::Shapes:
+            case tc::PlotStyle::Characters: {
+                const QString shape = QString::fromStdString(std::string(tc::to_string(pd.shape)));
+                for (int i = a; i <= last; ++i) {
+                    if (!std::isfinite(vals[i]) || i >= bars_.size()) continue;
+                    double y;
+                    switch (pd.location) {
+                        case tc::Location::AboveBar: y = y_of(pane, bars_[i].h) - 10; break;
+                        case tc::Location::BelowBar: y = y_of(pane, bars_[i].l) + 10; break;
+                        case tc::Location::Top: y = pane.plot.top() + 10; break;
+                        case tc::Location::Bottom: y = pane.plot.bottom() - 10; break;
+                        default: y = y_of(pane, vals[i]);
+                    }
+                    if (pd.style == tc::PlotStyle::Characters) {
+                        p.setPen(point_color(i));
+                        p.drawText(QRectF(x_of(i) - 10, y - 8, 20, 16), Qt::AlignCenter, QString::fromStdString(pd.character));
+                    } else {
+                        draw_marker(p, shape, QPointF(x_of(i), y), std::max(3.0, std::min(7.0, spacing_ * 0.45)), point_color(i));
+                    }
+                }
+                break;
+            }
+        }
+    }
+    // Price histograms (volume profile).
+    for (const auto& [id, h] : m.histograms) {
+        const auto& s = h.spec;
+        if (s.rows.empty()) continue;
+        const double x0 = x_of_time(s.time_start) - spacing_ / 2;
+        const double x1 = x_of_time(s.time_end) - spacing_ / 2;
+        if (!std::isfinite(x0) || !std::isfinite(x1) || x1 < pane.plot.left() || x0 > pane.plot.right()) continue;
+        double maxv = 0;
+        for (const auto& r : s.rows) maxv = std::max(maxv, r.value_a + r.value_b);
+        if (!(maxv > 0)) continue;
+        const double span = (x1 - x0) * s.width_fraction;
+        if (s.value_area_low.has_value() && s.value_area_high.has_value()) {
+            const double ya = y_of(pane, s.value_area_high.value()), yb = y_of(pane, s.value_area_low.value());
+            p.fillRect(QRectF(x0, ya, x1 - x0, yb - ya), qc(s.value_area_color));
+        }
+        for (const auto& r : s.rows) {
+            const double yt = y_of(pane, r.price_high), yb = y_of(pane, r.price_low);
+            const double hgt = std::max(1.0, yb - yt - 1);
+            const double wa = span * r.value_a / maxv, wb = span * r.value_b / maxv;
+            if (s.grow_from_start) {
+                p.fillRect(QRectF(x0, yt, wa, hgt), qc(s.color_a));
+                p.fillRect(QRectF(x0 + wa, yt, wb, hgt), qc(s.color_b));
+            } else {
+                p.fillRect(QRectF(x1 - wa - wb, yt, wb, hgt), qc(s.color_b));
+                p.fillRect(QRectF(x1 - wa, yt, wa, hgt), qc(s.color_a));
+            }
+        }
+        if (s.poc_price.has_value()) {
+            p.setPen(QPen(qc(s.poc_color), 1.5));
+            const double y = y_of(pane, s.poc_price.value());
+            p.drawLine(QPointF(x0, y), QPointF(x1, y));
+        }
+        push_log(QString("pane %1 layer %2 histogram rows %3").arg(pane.id).arg(l.id).arg(s.rows.size()));
+    }
+    // Script-owned drawing objects.
+    for (const auto& [id, o] : m.drawings) {
+        auto pt = [&](const tc::ChartPoint& cp) {
+            const double x = cp.kind == tc::ChartPoint::Kind::BarIndex ? x_of(double(cp.bar)) : x_of_time(cp.time);
+            return QPointF(x, y_of(pane, cp.price));
+        };
+        if (o.points.empty()) continue;
+        switch (o.type) {
+            case tc::ObjectType::Line:
+            case tc::ObjectType::Polyline: {
+                if (o.points.size() < 2) break;
+                p.setPen(QPen(qc(o.color), o.line_width, ntf_pen(o.style)));
+                QPointF a1 = pt(o.points[0]), a2 = pt(o.points[1]);
+                if (o.extension & 1) a1.setX(pane.plot.left());
+                if (o.extension & 2) a2.setX(pane.plot.right());
+                p.drawLine(a1, a2);
+                break;
+            }
+            case tc::ObjectType::Box: {
+                if (o.points.size() < 2) break;
+                const QRectF r(pt(o.points[0]), pt(o.points[1]));
+                p.setPen(QPen(qc(o.color), o.line_width));
+                p.setBrush(qc(o.fill));
+                p.drawRect(r.normalized());
+                if (!o.text.empty()) {
+                    p.setPen(qc(o.text_color));
+                    p.drawText(r.normalized(), Qt::AlignCenter, QString::fromStdString(o.text));
+                }
+                break;
+            }
+            case tc::ObjectType::Label: {
+                const QPointF c = pt(o.points[0]);
+                const QString text = QString::fromStdString(o.text);
+                QFont f = font();
+                if (o.font_size > 0) f.setPointSizeF(o.font_size);
+                p.setFont(f);
+                const QFontMetrics fm(f);
+                QRectF r(0, 0, fm.horizontalAdvance(text) + 10, fm.height() + 4);
+                if (o.style == 5 || o.halign == 1) r.moveTopLeft(QPointF(c.x() + 4, c.y() - r.height() / 2));
+                else r.moveCenter(c);
+                if (qc(o.fill).alpha() > 0) {
+                    p.setPen(Qt::NoPen);
+                    p.setBrush(qc(o.fill));
+                    p.drawRoundedRect(r, 3, 3);
+                }
+                p.setPen(qc(o.text_color));
+                p.drawText(r, Qt::AlignCenter, text);
+                p.setFont(font());
+                break;
+            }
+            default: {
+                draw_marker(p, "circle", pt(o.points[0]), 4, qc(o.color));
+            }
+        }
+    }
+    // Tables, anchored to the pane corners.
+    for (const auto& [id, t] : m.tables) {
+        const auto& s = t.spec;
+        const QFontMetrics fm(font());
+        QVector<int> colw(int(s.columns), 30);
+        for (const auto& c : s.cells)
+            if (c.column < s.columns) colw[int(c.column)] = std::max(colw[int(c.column)], fm.horizontalAdvance(QString::fromStdString(c.text)) + 12);
+        int tw = 0;
+        for (int w : colw) tw += w;
+        const int rh = fm.height() + 6, th = rh * int(s.rows);
+        int x0 = pane.plot.left() + 8, y0 = pane.plot.top() + 8;
+        const int an = static_cast<int>(s.anchor);
+        if (an % 3 == 0) x0 = pane.plot.right() - tw - 8;
+        else if (an % 3 == 2) x0 = pane.plot.center().x() - tw / 2;
+        if (an >= 7) y0 = pane.plot.bottom() - th - 8;
+        else if (an >= 4) y0 = pane.plot.center().y() - th / 2;
+        p.setPen(QPen(qc(s.frame), s.frame_width));
+        p.setBrush(qc(s.background));
+        p.drawRect(QRect(x0, y0, tw, th));
+        for (const auto& c : s.cells) {
+            int cx = x0;
+            for (int k = 0; k < int(c.column) && k < colw.size(); ++k) cx += colw[k];
+            const QRect cr(cx, y0 + int(c.row) * rh, c.column < s.columns ? colw[int(c.column)] : 30, rh);
+            if (qc(c.background).alpha() > 0) p.fillRect(cr, qc(c.background));
+            p.setPen(qc(c.text_color));
+            p.drawText(cr, Qt::AlignCenter, QString::fromStdString(c.text));
+        }
+    }
+}
+
+QVector<double> ChartView::operand_values(const Operand& op) const {
+    QVector<double> v(bars_.size(), NAN);
+    if (op.kind == "const") {
+        v.fill(op.value);
+        return v;
+    }
+    if (op.kind == "plot") {
+        if (!lookup_) return v;
+        const StudyView sv = lookup_(op.layer);
+        if (!sv.model) return v;
+        auto it = sv.model->plots.find(op.plot);
+        if (it == sv.model->plots.end()) return v;
+        for (int i = 0; i < v.size() && i < int(it->second.values.size()); ++i) v[i] = it->second.values[i];
+        return v;
+    }
+    ChartConfig c = cfg_;
+    for (int i = 0; i < bars_.size(); ++i) {
+        const auto& b = bars_[i];
+        v[i] = op.field == "open" ? b.o : op.field == "high" ? b.h : op.field == "low" ? b.l
+               : op.field == "volume" ? b.v : op.field == "hl2" ? (b.h + b.l) / 2 : op.field == "hlc3" ? (b.h + b.l + b.c) / 3 : b.c;
+    }
+    return v;
+}
+
+void ChartView::trigger_marks(const LayerState& l, QVector<char>& marks, QVector<char>& holds) {
+    const TriggerRule r = TriggerRule::from_json(l.config["rule"].toObject());
+    marks = QVector<char>(bars_.size(), 0);
+    holds = QVector<char>(bars_.size(), 0);
+    if (r.source == "alert") {
+        if (!lookup_) return;
+        const StudyView sv = lookup_(r.alert_layer);
+        if (!sv.model) return;
+        for (const auto& a : sv.model->alerts)
+            if (QString::fromStdString(a.key) == r.alert_key && a.bar_index >= 0 && a.bar_index < marks.size()) marks[int(a.bar_index)] = 1;
+        return;
+    }
+    holds = evaluate_rule(r, operand_values(r.a), operand_values(r.b), operand_values(r.b2));
+    if (r.op == TriggerOp::CrossesAbove || r.op == TriggerOp::CrossesBelow) marks = holds;
+    else marks = edges(holds);
+    // Once per bar close: the live (unconfirmed) bar is not marked.
+    if (r.frequency == "once_per_bar_close" && series_ && !series_->tail.isEmpty() && !marks.isEmpty()) marks.back() = 0;
+}
+
+QVector<TriggerHit> ChartView::trigger_hits(const QString& layer_id) {
+    QVector<TriggerHit> out;
+    for (const auto& l : layers_) {
+        if (l.id != layer_id || l.kind != LayerKind::Trigger) continue;
+        QVector<char> marks, holds;
+        trigger_marks(l, marks, holds);
+        const TriggerRule r = TriggerRule::from_json(l.config["rule"].toObject());
+        for (int i = 0; i < marks.size(); ++i)
+            if (marks[i]) out.push_back({l.id, i, i < times_.size() ? times_[i] : 0, r.message});
+    }
+    return out;
+}
+
+void ChartView::render_trigger_layer(QPainter& p, const Pane& pane, const LayerState& l) {
+    if (pane.id != 0) return;
+    QVector<char> marks, holds;
+    trigger_marks(l, marks, holds);
+    const TriggerRule r = TriggerRule::from_json(l.config["rule"].toObject());
+    const auto [a, b] = visible_range();
+    int count = 0;
+    for (int i = a; i <= b && i < marks.size(); ++i) {
+        if (r.background && holds.value(i)) {
+            QColor c = r.color;
+            c.setAlpha(35);
+            p.fillRect(QRectF(x_of(i) - spacing_ / 2, pane.plot.top(), spacing_, pane.plot.height()), c);
+        }
+        if (!marks[i]) continue;
+        ++count;
+        const auto& bar = bars_[i];
+        double y = r.position == "above" ? y_of(pane, bar.h) - 12 : r.position == "price" ? y_of(pane, bar.c) : y_of(pane, bar.l) + 12;
+        draw_marker(p, r.marker, QPointF(x_of(i), y), std::max(4.0, std::min(8.0, spacing_ * 0.5)), r.color);
+        if (r.label && spacing_ >= 6) {
+            p.setPen(r.color);
+            p.drawText(QPointF(x_of(i) + 6, y + (r.position == "above" ? -4 : 12)), l.name);
+        }
+    }
+    push_log(QString("pane 0 trigger %1 markers %2").arg(l.id).arg(count));
+}
+
+QVector<QPointF> ChartView::drawing_points(const Pane& pane, const Drawing& d) const {
+    QVector<QPointF> pts;
+    for (const auto& a : d.anchors) {
+        double price = a.price;
+        if (convert_) price = convert_(a.t, a.price);
+        const double x = x_of_time(a.t);
+        pts.push_back(QPointF(x, std::isfinite(price) ? y_of(pane, price) : NAN));
+    }
+    return pts;
+}
+
+void ChartView::render_drawing(QPainter& p, const Pane& pane, const Drawing& d, bool selected) {
+    const auto pts = drawing_points(pane, d);
+    if (pts.isEmpty()) return;
+    for (const auto& q : pts)
+        if (!std::isfinite(q.y())) return;  // no conversion rate for an anchor
+    QPen pen(d.color, d.width, pen_style(d.line_style));
+    p.setPen(pen);
+    p.setBrush(Qt::NoBrush);
+    const QRect r = pane.plot;
+    auto extend = [&](QPointF a, QPointF b, bool both) -> QLineF {
+        if (std::fabs(b.x() - a.x()) < 1e-6) return QLineF(a.x(), r.top(), a.x(), r.bottom());
+        const double k = (b.y() - a.y()) / (b.x() - a.x());
+        const double xr = b.x() >= a.x() ? r.right() : r.left();
+        QPointF end(xr, a.y() + k * (xr - a.x()));
+        if (!both) return QLineF(a, end);
+        const double xl = b.x() >= a.x() ? r.left() : r.right();
+        return QLineF(QPointF(xl, a.y() + k * (xl - a.x())), end);
+    };
+    switch (d.tool) {
+        case DrawTool::TrendLine:
+            if (pts.size() >= 2) p.drawLine(pts[0], pts[1]);
+            break;
+        case DrawTool::Ray:
+            if (pts.size() >= 2) p.drawLine(extend(pts[0], pts[1], false));
+            break;
+        case DrawTool::ExtendedLine:
+            if (pts.size() >= 2) p.drawLine(extend(pts[0], pts[1], true));
+            break;
+        case DrawTool::HorizontalLine:
+            p.drawLine(QPointF(r.left(), pts[0].y()), QPointF(r.right(), pts[0].y()));
+            p.drawText(QPointF(r.right() - 70, pts[0].y() - 3), format_price(d.anchors[0].price, decimals_));
+            break;
+        case DrawTool::HorizontalRay:
+            p.drawLine(pts[0], QPointF(r.right(), pts[0].y()));
+            break;
+        case DrawTool::VerticalLine:
+            p.drawLine(QPointF(pts[0].x(), r.top()), QPointF(pts[0].x(), r.bottom()));
+            break;
+        case DrawTool::Rectangle:
+            if (pts.size() >= 2) {
+                p.setBrush(d.fill);
+                p.drawRect(QRectF(pts[0], pts[1]).normalized());
+            }
+            break;
+        case DrawTool::ParallelChannel:
+            if (pts.size() >= 2) {
+                p.drawLine(pts[0], pts[1]);
+                if (pts.size() >= 3) {
+                    const QPointF off = pts[2] - pts[0];
+                    const QPointF d2 = QPointF(0, off.y() - (pts[1].y() - pts[0].y()) * (pts[2].x() - pts[0].x()) / std::max(1e-6, pts[1].x() - pts[0].x()));
+                    p.drawLine(pts[0] + d2, pts[1] + d2);
+                    QPolygonF poly{pts[0], pts[1], pts[1] + d2, pts[0] + d2};
+                    p.setPen(Qt::NoPen);
+                    p.setBrush(d.fill);
+                    p.drawPolygon(poly);
+                }
+            }
+            break;
+        case DrawTool::Fibonacci:
+            if (pts.size() >= 2) {
+                // Level f is at second point + f x (first - second). Bands between consecutive
+                // levels (in level order) are shaded in the lower level's colour when filling is on
+                // for the drawing and that level; the lines and labels go on top in each level's colour.
+                const double p0 = d.anchors[0].price, p1 = d.anchors[1].price;
+                const double xl = std::min(pts[0].x(), pts[1].x()), xr = r.right();
+                QVector<FibLevel> levels = d.fib_levels;
+                std::sort(levels.begin(), levels.end(), [](const FibLevel& a, const FibLevel& b) { return a.value < b.value; });
+                auto price_of = [&](double f) { return p1 + (p0 - p1) * f; };
+                auto y_at = [&](double f) {
+                    const double price = price_of(f);
+                    return y_of(pane, convert_ ? convert_(d.anchors[1].t, price) : price);
+                };
+                if (d.fib_fill) {
+                    p.setPen(Qt::NoPen);
+                    for (int i = 0; i + 1 < levels.size(); ++i) {
+                        if (!levels[i].fill) continue;
+                        QColor c = levels[i].color;
+                        c.setAlphaF(c.alphaF() * std::clamp(d.fib_fill_opacity, 0, 100) / 100.0);
+                        p.setBrush(c);
+                        const double ya = y_at(levels[i].value), yb = y_at(levels[i + 1].value);
+                        p.drawRect(QRectF(QPointF(xl, std::min(ya, yb)), QPointF(xr, std::max(ya, yb))));
+                    }
+                    p.setBrush(Qt::NoBrush);
+                }
+                for (const auto& lv : levels) {
+                    const double y = y_at(lv.value);
+                    p.setPen(QPen(lv.color, d.width, pen_style(d.line_style)));
+                    p.drawLine(QPointF(xl, y), QPointF(xr, y));
+                    p.drawText(QPointF(xl + 4, y - 3),
+                               QString("%1  (%2)").arg(lv.value, 0, 'f', 3).arg(format_price(price_of(lv.value), decimals_)));
+                }
+                p.setPen(QPen(d.color, 1, Qt::DashLine));
+                p.drawLine(pts[0], pts[1]);
+                push_log(QString("fib levels %1 fill %2").arg(levels.size()).arg(d.fib_fill ? "on" : "off"));
+            }
+            break;
+        case DrawTool::Text: {
+            QFont f = font();
+            f.setPointSize(d.font_size);
+            p.setFont(f);
+            p.setPen(d.color);
+            p.drawText(pts[0], d.text.isEmpty() ? QStringLiteral("Text") : d.text);
+            p.setFont(font());
+            break;
+        }
+        case DrawTool::Arrow:
+            if (pts.size() >= 2) {
+                p.drawLine(pts[0], pts[1]);
+                const QLineF ln(pts[1], pts[0]);
+                const double ang = std::atan2(-ln.dy(), ln.dx());
+                const QPointF a1 = pts[1] + QPointF(std::cos(ang + 0.4) * 12, -std::sin(ang + 0.4) * 12);
+                const QPointF a2 = pts[1] + QPointF(std::cos(ang - 0.4) * 12, -std::sin(ang - 0.4) * 12);
+                p.setBrush(d.color);
+                p.drawPolygon(QPolygonF{pts[1], a1, a2});
+            }
+            break;
+        case DrawTool::Measure:
+            if (pts.size() >= 2) {
+                const QRectF box = QRectF(pts[0], pts[1]).normalized();
+                const double dp = d.anchors[1].price - d.anchors[0].price;
+                QColor c = dp >= 0 ? cfg_.up : cfg_.down;
+                c.setAlpha(45);
+                p.fillRect(box, c);
+                p.setPen(dp >= 0 ? cfg_.up : cfg_.down);
+                const double pct = d.anchors[0].price != 0 ? 100.0 * dp / d.anchors[0].price : NAN;
+                const int bars = int(std::round(index_at(pts[1].x()) - index_at(pts[0].x())));
+                p.drawText(box.adjusted(4, 4, -4, -4), Qt::AlignCenter,
+                           QString("%1 (%2%)\n%3 bars").arg(format_price(dp, decimals_)).arg(pct, 0, 'f', 2).arg(bars));
+            }
+            break;
+        case DrawTool::None: break;
+    }
+    if (selected) {
+        p.setPen(QPen(theme_.accent, 1));
+        p.setBrush(theme_.bg);
+        for (const auto& q : pts) p.drawEllipse(q, 4, 4);
+    }
+}
+
+void ChartView::render_drawings_layer(QPainter& p, const Pane& pane, const LayerState& l) {
+    if (pane.id != 0) return;
+    QVector<const Drawing*> ds;
+    for (const auto& d : drawings_)
+        if (d.layer == l.id && d.visible_on(interval_)) ds.push_back(&d);
+    std::stable_sort(ds.begin(), ds.end(), [](const Drawing* a, const Drawing* b) { return a->z < b->z; });
+    for (const auto* d : ds) render_drawing(p, pane, *d, d->uid == selected_);
+    push_log(QString("pane 0 drawings %1 count %2").arg(l.id).arg(ds.size()));
+}
+
+void ChartView::render_y_axis(QPainter& p, const Pane& pane) {
+    p.fillRect(pane.axis, theme_.axis_bg);
+    p.setPen(theme_.border);
+    p.drawLine(pane.axis.topLeft(), pane.axis.bottomLeft());
+    p.setPen(theme_.text);
+    const double step = nice_step(pane.vmax - pane.vmin, std::max(2, pane.plot.height() / 60));
+    int dec = decimals_;
+    if (pane.id != 0) dec = step >= 1 ? 0 : step >= 0.1 ? 1 : 2;
+    if (step > 0) {
+        for (double v = std::ceil(pane.vmin / step) * step; v <= pane.vmax; v += step) {
+            const double y = y_of(pane, v);
+            if (y < pane.plot.top() + 6 || y > pane.plot.bottom() - 6) continue;
+            QString label = format_price(v, dec);
+            if (pane.id != 0 && std::fabs(v) >= 1e6) label = QString::number(v / 1e6, 'f', 1) + "M";
+            p.drawText(QRectF(pane.axis.left() + 4, y - 8, axis_w_ - 6, 16), Qt::AlignLeft | Qt::AlignVCenter, label);
+        }
+    }
+    if (pane.id == 0 && !bars_.isEmpty() && cfg_.last_price_line && chart_visible()) {  // part of the chart layer
+        const auto& last = bars_.back();
+        const double y = y_of(pane, last.c);
+        const QColor c = last.c >= last.o ? cfg_.up : cfg_.down;
+        p.fillRect(QRectF(pane.axis.left(), y - 9, axis_w_, 18), c);
+        p.setPen(Qt::white);
+        p.drawText(QRectF(pane.axis.left() + 4, y - 9, axis_w_ - 6, 18), Qt::AlignLeft | Qt::AlignVCenter, format_price(last.c, decimals_));
+    }
+    if (pane.id == 0 && !currency_label_.isEmpty()) {
+        p.setPen(theme_.text);
+        QFont f = font();
+        f.setPointSizeF(f.pointSizeF() * 0.85);
+        p.setFont(f);
+        p.drawText(QRectF(pane.axis.left() + 2, pane.plot.bottom() - 16, axis_w_ - 4, 14), Qt::AlignCenter, currency_label_);
+        p.setFont(font());
+    }
+    if (!pane.auto_scale) {
+        p.setPen(theme_.accent);
+        p.drawText(QRectF(pane.axis.left() + 2, pane.plot.top() + 2, axis_w_ - 4, 14), Qt::AlignRight, "M");
+    }
+}
+
+void ChartView::render_x_axis(QPainter& p) {
+    const QRect r(0, height() - xaxis_h_, width(), xaxis_h_);
+    p.fillRect(r, theme_.axis_bg);
+    p.setPen(theme_.border);
+    p.drawLine(r.topLeft(), r.topRight());
+    if (times_.isEmpty()) return;
+    p.setPen(theme_.text);
+    const auto [a, b] = visible_range();
+    const int every = std::max(1, int(110 / spacing_));
+    QDate prev_day;
+    for (int i = a; i <= b; ++i) {
+        if (i % every != 0) continue;
+        const Millis t = times_[i];
+        const QDateTime dt = QDateTime::fromMSecsSinceEpoch(t, QTimeZone::systemTimeZone());
+        QString label;
+        bool emphasise = false;
+        if (!time_axis_) label = fmt_time(t, interval_, false);
+        else if (interval_intraday(interval_)) {
+            if (dt.date() != prev_day) {
+                label = dt.toString("dd MMM");
+                emphasise = true;
+            } else {
+                label = dt.toString("HH:mm");
+            }
+            prev_day = dt.date();
+        } else if (interval_ == Interval::MN1) {
+            label = dt.toString(dt.date().month() == 1 ? "yyyy" : "MMM");
+            emphasise = dt.date().month() == 1;
+        } else {
+            label = dt.toString(dt.date().day() <= 7 && dt.date().month() == 1 ? "yyyy" : "dd MMM");
+        }
+        QFont f = font();
+        f.setBold(emphasise);
+        p.setFont(f);
+        p.drawText(QRectF(x_of(i) - 40, r.top() + 4, 80, r.height() - 6), Qt::AlignHCenter | Qt::AlignTop, label);
+    }
+    p.setFont(font());
+    if (series_ && series_->clock_aligned) {
+        p.setPen(theme_.accent);
+        p.drawText(QRectF(4, r.top() + 4, 160, 16), Qt::AlignLeft, "clock-aligned 1h source");
+    }
+}
+
+void ChartView::render_overlay(QPainter& p) {
+    p.setRenderHint(QPainter::Antialiasing, true);
+    // Legend: symbol line + per-layer values at the crosshair (or the last bar).
+    int idx = bars_.size() - 1;
+    if (mouse_in_ && !bars_.isEmpty()) idx = std::clamp(int(std::lround(index_at(mouse_.x()))), 0, int(bars_.size()) - 1);
+    const Pane* main = pane(0);
+    if (!main) return;
+    int y = main->plot.top() + 16;
+    p.setPen(theme_.text);
+    QFont bold = font();
+    bold.setBold(true);
+    p.setFont(bold);
+    QString head = title_ + "  ·  " + interval_name(interval_);
+    p.drawText(QPointF(8, y), head);
+    int hx = 8 + QFontMetrics(bold).horizontalAdvance(head) + 10;
+    p.setFont(font());
+    if (idx >= 0 && idx < bars_.size()) {
+        const auto& b = bars_[idx];
+        const QColor c = b.c >= b.o ? cfg_.up : cfg_.down;
+        p.setPen(c);
+        QString ohlc = QString("O %1  H %2  L %3  C %4").arg(format_price(b.o, decimals_), format_price(b.h, decimals_),
+                                                               format_price(b.l, decimals_), format_price(b.c, decimals_));
+        if (std::isfinite(b.v)) ohlc += QString("  V %1").arg(QLocale::c().toString(b.v, 'f', 0));
+        if (b.status == 1) ohlc += "  (provisional)";
+        p.drawText(QPointF(hx, y), ohlc);
+    }
+    int bx = width() - axis_w_ - 8;
+    for (const auto& badge : badges_) {
+        const int w = QFontMetrics(font()).horizontalAdvance(badge) + 12;
+        bx -= w;
+        QRectF br(bx, main->plot.top() + 4, w, 18);
+        p.setPen(Qt::NoPen);
+        p.setBrush(badge.contains("synthetic", Qt::CaseInsensitive) || badge.contains("DEMO") ? QColor(156, 39, 176, 200)
+                   : badge.contains("delayed", Qt::CaseInsensitive)                          ? QColor(255, 152, 0, 200)
+                                                                                             : QColor(41, 98, 255, 200));
+        p.drawRoundedRect(br, 4, 4);
+        p.setPen(Qt::white);
+        p.drawText(br, Qt::AlignCenter, badge);
+        bx -= 6;
+    }
+    // Indicator legends in each pane, like commercial apps': name and main input values, then each
+    // visible plot's value in its colour. Hovering a row shows eye / settings / remove buttons;
+    // double-clicking it opens the settings. Hidden indicators stay listed, dimmed.
+    legend_rows_.clear();
+    QHash<int, int> pane_y;
+    const QFontMetrics fm(font());
+    for (const auto& l : layers_) {
+        if (l.kind != LayerKind::Indicator || !lookup_ || is_fill(l)) continue;
+        const Pane* pn = pane(l.pane);
+        if (!pn) continue;
+        int& ly = pane_y[pn->id];
+        if (ly == 0) ly = pn->plot.top() + (pn->id == 0 ? 34 : 16);
+        const StudyView sv = lookup_(l.id);
+        QColor dim = theme_.text;
+        dim.setAlpha(110);
+        const QColor base = !sv.error.isEmpty() ? QColor(239, 83, 80) : l.visible ? theme_.text : dim;
+        double x = 8;
+        auto put = [&](const QString& s, const QColor& c) {
+            p.setPen(c);
+            p.drawText(QPointF(x, ly), s);
+            x += fm.horizontalAdvance(s);
+        };
+        QString head = l.name;
+        if (sv.desc) {
+            const QString sum = input_summary(*sv.desc, l.inputs);
+            if (!sum.isEmpty()) head += " " + sum;
+        }
+        put(head, base);
+        const int text_right = int(x);
+        if (sv.desc && sv.model && l.visible) {
+            const QJsonObject so = l.style["plots"].toObject();
+            for (const auto& pd : sv.desc->plots) {
+                if (pd.is_level || pd.style == tc::PlotStyle::Shapes || pd.style == tc::PlotStyle::Characters) continue;
+                const auto o = so[QString::number(pd.id.value())].toObject();
+                if (!o["visible"].toBool(pd.visible)) continue;
+                auto it = sv.model->plots.find(pd.id.value());
+                const int vi = idx - pd.offset;  // the value drawn at the crosshair's bar
+                if (it == sv.model->plots.end() || vi < 0 || vi >= int(it->second.values.size())) continue;
+                const double v = it->second.values[vi];
+                QColor c(o["color"].toString());
+                if (!c.isValid()) c = qc(pd.color);
+                c.setAlpha(255);
+                put("  " + (std::isfinite(v) ? format_price(v, pn->id == 0 ? decimals_ : 2) : QStringLiteral("—")), c);
+            }
+        }
+        QString tail;
+        if (sv.suspended) tail = "  [suspended]";
+        else if (!sv.error.isEmpty()) tail = "  [error]";
+        else if (!sv.notices.isEmpty()) tail = "  ⚠ " + sv.notices.back();
+        else if (sv.running && (!sv.model || sv.model->plots.empty()) && sv.desc && !sv.desc->plots.empty()) tail = "  …";
+        if (!tail.isEmpty()) put(tail, base);
+        LegendRow row;
+        row.item = l.id;
+        row.text = QRect(4, ly - fm.ascent() - 1, text_right - 4 + 4, fm.height() + 2);
+        const int s = fm.height();
+        const int bx = int(x) + 8, by = ly - fm.ascent();
+        row.eye = QRect(bx, by, s, s);
+        row.gear = QRect(bx + s + 4, by, s, s);
+        row.close = QRect(bx + 2 * (s + 4), by, s, s);
+        const QRect whole = row.text.united(row.close).adjusted(0, -1, 4, 1);
+        if (mouse_in_ && whole.contains(mouse_)) {
+            // Buttons on hover.
+            p.setPen(Qt::NoPen);
+            QColor bg = theme_.label_bg;
+            bg.setAlpha(170);
+            p.setBrush(bg);
+            p.drawRoundedRect(QRectF(row.eye.left() - 3, by - 1, row.close.right() - row.eye.left() + 7, s + 2), 3, 3);
+            QPen pen(theme_.text, 1.3);
+            p.setPen(pen);
+            p.setBrush(Qt::NoBrush);
+            const QRectF e = QRectF(row.eye).adjusted(1, s * 0.25, -1, -s * 0.25);
+            p.drawEllipse(e);  // eye
+            p.setBrush(theme_.text);
+            p.drawEllipse(e.center(), s * 0.13, s * 0.13);
+            if (!l.visible) p.drawLine(QPointF(row.eye.left(), row.eye.bottom()), QPointF(row.eye.right(), row.eye.top()));
+            p.setBrush(Qt::NoBrush);
+            const QPointF gc = QRectF(row.gear).center();  // gear: a ring with eight teeth
+            for (int t = 0; t < 8; ++t) {
+                const double a = t * 0.78539816339744831;  // 45 degrees
+                p.drawLine(gc + QPointF(std::cos(a), std::sin(a)) * (s * 0.28), gc + QPointF(std::cos(a), std::sin(a)) * (s * 0.45));
+            }
+            p.drawEllipse(gc, s * 0.26, s * 0.26);
+            const QRectF c = QRectF(row.close).adjusted(s * 0.22, s * 0.22, -s * 0.22, -s * 0.22);  // remove: a cross
+            p.drawLine(c.topLeft(), c.bottomRight());
+            p.drawLine(c.topRight(), c.bottomLeft());
+        }
+        legend_rows_.push_back(row);
+        ly += 16;
+    }
+    if (drawings_ro_) {
+        p.setPen(QColor(255, 152, 0));
+        p.drawText(QPointF(8, height() - xaxis_h_ - 8), "Drawings are read-only in base-currency mode");
+    }
+    if (series_ && !series_->notice.isEmpty() && !bars_.isEmpty()) {
+        p.setPen(QColor(255, 152, 0));
+        p.drawText(QPointF(8, height() - xaxis_h_ - 22), series_->notice);
+    }
+    if (series_ && !series_->pending.isEmpty() && !bars_.isEmpty()) {
+        p.setPen(theme_.accent);
+        p.drawText(QPointF(8, height() - xaxis_h_ - 36), "Fetching history…");
+    }
+    if (!mouse_in_ || bars_.isEmpty()) return;
+    // Crosshair spans all panes.
+    p.setPen(QPen(theme_.crosshair, 1, Qt::DashLine));
+    const double cx = x_of(std::round(index_at(mouse_.x())));
+    p.drawLine(QPointF(cx, 0), QPointF(cx, height() - xaxis_h_));
+    if (const Pane* pn = pane_at(mouse_)) {
+        p.drawLine(QPointF(0, mouse_.y()), QPointF(width() - axis_w_, mouse_.y()));
+        const double v = value_at(*pn, mouse_.y());
+        p.fillRect(QRectF(width() - axis_w_, mouse_.y() - 9, axis_w_, 18), theme_.label_bg);
+        p.setPen(Qt::white);
+        p.drawText(QRectF(width() - axis_w_ + 4, mouse_.y() - 9, axis_w_ - 6, 18), Qt::AlignLeft | Qt::AlignVCenter,
+                   format_price(v, pn->id == 0 ? decimals_ : 2));
+    }
+    if (idx >= 0 && idx < times_.size()) {
+        const QString tl = fmt_time(times_[idx], interval_, true);
+        const int w = QFontMetrics(font()).horizontalAdvance(tl) + 12;
+        const QRectF tr(cx - w / 2.0, height() - xaxis_h_, w, xaxis_h_);
+        p.fillRect(tr, theme_.label_bg);
+        p.setPen(Qt::white);
+        p.drawText(tr, Qt::AlignCenter, tl);
+    }
+}
+
+QString ChartView::input_summary(const tc::StudyDescriptor& desc, const QJsonObject& inputs) {
+    QStringList parts;
+    QString off_group;  // a group whose switch-like option is "None"/"Off": the rest of it says nothing
+    for (const auto& in : desc.inputs) {
+        const QString type = QString::fromStdString(in.type);
+        const QString group = QString::fromStdString(in.group);
+        if (type != "int" && type != "float" && type != "source" && type != "enum") continue;
+        if (group == "Style" || group == "Appearance" || group == "Lines" || group == "Labels" || group == "Fixed range" ||
+            group == "Levels" || group == "Bands Settings")
+            continue;
+        if (!group.isEmpty() && group == off_group) continue;
+        const QJsonValue v = inputs.value(QString::fromStdString(in.key));
+        QString text;
+        if (type == "int") {
+            const int n = v.isDouble() ? v.toInt() : int(in.default_value.get<std::int64_t>());
+            if (in.key == "offset" && n == 0) continue;  // a zero offset says nothing
+            text = QString::number(n);
+        } else if (type == "float") {
+            text = QString::number(v.isDouble() ? v.toDouble() : in.default_value.get<double>(), 'g', 6);
+        } else {
+            const QString k = v.isString() ? v.toString() : QString::fromStdString(in.default_value.get<std::string>());
+            if (type == "enum" && (k == "none" || k == "off")) {  // switched off: nothing to show
+                off_group = group;
+                continue;
+            }
+            text = k;
+            if (type == "enum")
+                for (const auto& [key, label] : in.options)
+                    if (QString::fromStdString(key) == k) {
+                        text = QString::fromStdString(label);
+                        const int paren = text.indexOf(" (");  // "Session (regular, ...)" -> "Session"
+                        if (paren > 0) text = text.left(paren);
+                    }
+        }
+        parts << text;
+        if (parts.size() >= 5) break;
+    }
+    return parts.join(' ');
+}
+
+QPair<QString, ChartView::LegendPart> ChartView::legend_at(const QPoint& pt) const {
+    for (const auto& r : legend_rows_) {
+        if (r.eye.adjusted(-2, -2, 2, 2).contains(pt)) return {r.item, LegendPart::Eye};
+        if (r.gear.adjusted(-2, -2, 2, 2).contains(pt)) return {r.item, LegendPart::Settings};
+        if (r.close.adjusted(-2, -2, 2, 2).contains(pt)) return {r.item, LegendPart::Remove};
+        if (r.text.contains(pt)) return {r.item, LegendPart::Text};
+    }
+    return {QString(), LegendPart::None};
+}
+
+QString ChartView::hit_indicator_plot(const QPoint& pt) const {
+    if (!lookup_ || bars_.isEmpty()) return {};
+    const Pane* pn = nullptr;
+    for (const auto& p : panes_)
+        if (pt.y() >= p.plot.top() && pt.y() <= p.plot.bottom()) pn = &p;
+    if (!pn) return {};
+    const int idx = int(std::lround(index_at(pt.x())));
+    for (int k = layers_.size() - 1; k >= 0; --k) {
+        const auto& l = layers_[k];
+        if (l.kind != LayerKind::Indicator || !l.visible || l.pane != pn->id) continue;
+        const StudyView sv = lookup_(l.id);
+        if (!sv.desc || !sv.model) continue;
+        const QJsonObject so = l.style["plots"].toObject();
+        for (const auto& pd : sv.desc->plots) {
+            if (pd.is_level || pd.style == tc::PlotStyle::Shapes || pd.style == tc::PlotStyle::Characters) continue;
+            if (!so[QString::number(pd.id.value())].toObject()["visible"].toBool(pd.visible)) continue;
+            auto it = sv.model->plots.find(pd.id.value());
+            if (it == sv.model->plots.end()) continue;
+            const int vi = idx - pd.offset;
+            if (vi < 0 || vi >= int(it->second.values.size()) || !std::isfinite(it->second.values[vi])) continue;
+            if (std::fabs(y_of(*pn, it->second.values[vi]) - pt.y()) <= 5) return l.id;
+        }
+    }
+    return {};
+}
+
+// ================================================================ interaction
+Anchor ChartView::anchor_at(const QPoint& pt, bool snap) const {
+    Anchor a;
+    const Pane* main = pane(0);
+    if (!main) return a;
+    double idx = index_at(pt.x());
+    a.t = time_at(pt.x());
+    a.price = value_at(*main, pt.y());
+    const int i = int(std::lround(idx));
+    if (snap && i >= 0 && i < bars_.size()) {
+        // The magnet snaps to what is visible in the main pane: the bar's open, high, low and
+        // close while the chart layer is shown, and the values of visible indicator lines and
+        // levels at that bar. Hidden layers and hidden plots are never snapped to.
+        QVector<double> targets;
+        if (chart_visible()) {
+            const auto& b = bars_[i];
+            targets << b.o << b.h << b.l << b.c;
+        }
+        if (lookup_) {
+            for (const auto& l : layers_) {
+                if (l.kind != LayerKind::Indicator || !l.visible || l.pane != 0 || is_fill(l)) continue;
+                const StudyView sv = lookup_(l.id);
+                if (!sv.desc || !sv.model) continue;
+                const QJsonObject so = l.style["plots"].toObject();
+                for (const auto& pd : sv.desc->plots) {
+                    if (!so[QString::number(pd.id.value())].toObject()["visible"].toBool(pd.visible)) continue;
+                    if (pd.is_level) {
+                        targets << pd.level;
+                        continue;
+                    }
+                    if (pd.style == tc::PlotStyle::Shapes || pd.style == tc::PlotStyle::Characters) continue;
+                    auto it = sv.model->plots.find(pd.id.value());
+                    const int vi = i - pd.offset;
+                    if (it != sv.model->plots.end() && vi >= 0 && vi < int(it->second.values.size()))
+                        targets << it->second.values[vi];
+                }
+            }
+        }
+        double best = a.price, dist = INFINITY;
+        for (double v : targets) {
+            if (!std::isfinite(v)) continue;
+            const double d = std::fabs(y_of(*main, v) - pt.y());
+            if (d < dist && d < 14) {
+                dist = d;
+                best = v;
+            }
+        }
+        a.price = best;
+        a.t = times_[i];  // the bar's time: bars are the time axis, shown or not
+    }
+    if (convert_ && std::isfinite(a.price)) {
+        // Anchors are stored in the quoted price domain; this only happens in Actual mode.
+    }
+    return a;
+}
+
+QString ChartView::hit_drawing(const QPoint& pt, int* handle) const {
+    const Pane* main = pane(0);
+    if (!main) return {};
+    for (int k = drawings_.size() - 1; k >= 0; --k) {
+        const auto& d = drawings_[k];
+        if (!d.visible_on(interval_)) continue;
+        bool layer_visible = false;
+        for (const auto& l : layers_)
+            if (l.kind == LayerKind::Drawings && l.visible && l.id == d.layer) layer_visible = true;
+        if (!layer_visible) continue;
+        const auto pts = drawing_points(*main, d);
+        for (int h = 0; h < pts.size(); ++h)
+            if (QLineF(pts[h], pt).length() < 7) {
+                if (handle) *handle = h;
+                return d.uid;
+            }
+        if (handle) *handle = -1;
+        auto seg_dist = [](QPointF p, QPointF a, QPointF b) {
+            const QPointF ab = b - a;
+            const double len2 = ab.x() * ab.x() + ab.y() * ab.y();
+            double t = len2 > 0 ? QPointF::dotProduct(p - a, ab) / len2 : 0;
+            t = std::clamp(t, 0.0, 1.0);
+            return QLineF(p, a + t * ab).length();
+        };
+        switch (d.tool) {
+            case DrawTool::HorizontalLine:
+            case DrawTool::HorizontalRay:
+                if (std::fabs(pts[0].y() - pt.y()) < 5 && (d.tool == DrawTool::HorizontalLine || pt.x() >= pts[0].x())) return d.uid;
+                break;
+            case DrawTool::VerticalLine:
+                if (std::fabs(pts[0].x() - pt.x()) < 5) return d.uid;
+                break;
+            case DrawTool::Rectangle:
+            case DrawTool::Measure:
+                if (pts.size() >= 2 && QRectF(pts[0], pts[1]).normalized().adjusted(-4, -4, 4, 4).contains(pt)) return d.uid;
+                break;
+            case DrawTool::Text:
+                if (QRectF(pts[0].x(), pts[0].y() - 16, 120, 20).contains(pt)) return d.uid;
+                break;
+            case DrawTool::Fibonacci:
+                if (pts.size() >= 2 && pt.y() >= std::min(pts[0].y(), pts[1].y()) - 4 && pt.y() <= std::max(pts[0].y(), pts[1].y()) + 4 &&
+                    pt.x() >= std::min(pts[0].x(), pts[1].x()))
+                    return d.uid;
+                break;
+            default:
+                if (pts.size() >= 2 && seg_dist(pt, pts[0], pts[1]) < 5) return d.uid;
+        }
+    }
+    return {};
+}
+
+void ChartView::mousePressEvent(QMouseEvent* e) {
+    setFocus();
+    press_pos_ = e->pos();
+    press_offset_ = right_offset_;
+    press_spacing_ = spacing_;
+    if (e->button() != Qt::LeftButton) return;
+    // Indicator legend buttons.
+    if (tool_ == DrawTool::None) {
+        const auto [item, part] = legend_at(e->pos());
+        if (part == LegendPart::Eye) Q_EMIT item_visibility_toggled(item);
+        else if (part == LegendPart::Settings) Q_EMIT item_settings_requested(item);
+        else if (part == LegendPart::Remove) Q_EMIT item_remove_requested(item);
+        if (part != LegendPart::None) return;
+    }
+    // Separator drag (between panes).
+    for (int i = 1; i < panes_.size(); ++i)
+        if (std::abs(e->pos().y() - panes_[i].plot.top()) <= 3 && e->pos().x() < width() - axis_w_) {
+            drag_ = Drag::Separator;
+            sep_index_ = i;
+            return;
+        }
+    if (tool_ != DrawTool::None) {
+        const bool snap = magnet_ != bool(e->modifiers() & Qt::ShiftModifier);
+        pending_.push_back(anchor_at(e->pos(), snap));
+        if (pending_.size() >= draw_tool_points(tool_)) {
+            Drawing d;
+            d.uid = new_uid("d");
+            d.tool = tool_;
+            d.anchors = pending_;
+            d.interval = interval_name(interval_);
+            d.layer = drawing_target_;  // the window checks and assigns the owning layer
+            pending_.clear();
+            tool_ = DrawTool::None;
+            setCursor(Qt::ArrowCursor);
+            Q_EMIT drawing_created(d);
+            Q_EMIT tool_finished();
+        }
+        invalidate();
+        return;
+    }
+    if (e->pos().y() >= height() - xaxis_h_) {
+        drag_ = Drag::XAxis;
+        return;
+    }
+    if (e->pos().x() >= width() - axis_w_) {
+        if (Pane* pn = pane_at(e->pos())) {
+            drag_ = Drag::YAxis;
+            drag_pane_ = pn->id;
+            press_min_ = pn->vmin;
+            press_max_ = pn->vmax;
+        }
+        return;
+    }
+    int h = -1;
+    const QString hit = drawings_ro_ ? QString() : hit_drawing(e->pos(), &h);
+    if (!hit.isEmpty()) {
+        selected_ = hit;
+        for (const auto& d : drawings_)
+            if (d.uid == hit) drag_orig_ = d;
+        bool locked = drag_orig_.locked;
+        for (const auto& l : layers_)
+            if (l.id == drag_orig_.layer && l.locked) locked = true;
+        drag_ = locked ? Drag::None : (h >= 0 ? Drag::Handle : Drag::MoveDrawing);
+        handle_ = h;
+        invalidate();
+        return;
+    }
+    if (!selected_.isEmpty()) {
+        selected_.clear();
+        invalidate();
+    }
+    drag_ = Drag::Pan;
+    drag_pane_ = -1;
+    if (Pane* pn = pane_at(e->pos())) {
+        drag_pane_ = pn->id;
+        press_min_ = pn->vmin;
+        press_max_ = pn->vmax;
+    }
+    setCursor(Qt::ClosedHandCursor);
+}
+
+void ChartView::mouseMoveEvent(QMouseEvent* e) {
+    mouse_ = e->pos();
+    mouse_in_ = true;
+    const QPoint d = e->pos() - press_pos_;
+    switch (drag_) {
+        case Drag::Pan: {
+            // The bars follow the pointer: right shows earlier bars, down shows higher prices.
+            right_offset_ = press_offset_ - d.x() / spacing_;
+            if (Pane* pn = pane(drag_pane_)) {
+                if (pn->auto_scale && std::abs(d.y()) >= kVerticalPanThreshold) {
+                    // A clear vertical drag takes the pane off auto-scale, starting from the range it
+                    // shows now (double-click the price axis to go back to auto-scale).
+                    pn->auto_scale = false;
+                    press_min_ = pn->vmin;
+                    press_max_ = pn->vmax;
+                }
+                if (!pn->auto_scale) {
+                    const double frac = double(d.y()) / std::max(1, pn->plot.height());
+                    if (pn->log && press_min_ > 0 && press_max_ > 0) {
+                        const double k = std::exp((std::log(press_max_) - std::log(press_min_)) * frac);
+                        pn->min = press_min_ * k;
+                        pn->max = press_max_ * k;
+                    } else {
+                        const double dv = (press_max_ - press_min_) * frac;
+                        pn->min = press_min_ + dv;
+                        pn->max = press_max_ + dv;
+                    }
+                }
+            }
+            if (index_at(0) < 20 && backfill_timer_.elapsed() > 1500) {
+                backfill_timer_.restart();
+                Q_EMIT needs_backfill();
+            }
+            invalidate();
+            Q_EMIT view_changed();
+            break;
+        }
+        case Drag::XAxis: {
+            spacing_ = std::clamp(press_spacing_ * std::exp(-d.x() / 200.0), 1.0, 60.0);
+            invalidate();
+            Q_EMIT view_changed();
+            break;
+        }
+        case Drag::YAxis: {
+            if (Pane* pn = pane(drag_pane_)) {
+                pn->auto_scale = false;
+                const double mid = (press_max_ + press_min_) / 2, half = (press_max_ - press_min_) / 2 * std::exp(d.y() / 150.0);
+                pn->min = mid - half;
+                pn->max = mid + half;
+                invalidate();
+            }
+            break;
+        }
+        case Drag::Separator: {
+            if (sep_index_ > 0 && sep_index_ < panes_.size()) {
+                auto& a = panes_[sep_index_ - 1];
+                auto& b = panes_[sep_index_];
+                const double total_px = a.plot.height() + b.plot.height();
+                const double total_w = a.weight + b.weight;
+                const double ya = std::clamp(double(e->pos().y() - a.plot.top()), 30.0, total_px - 30.0);
+                a.weight = total_w * ya / total_px;
+                b.weight = total_w - a.weight;
+                invalidate();
+            }
+            break;
+        }
+        case Drag::MoveDrawing:
+        case Drag::Handle: {
+            const Pane* main = pane(0);
+            if (!main) break;
+            for (auto& dr : drawings_) {
+                if (dr.uid != selected_) continue;
+                const Anchor now = anchor_at(e->pos(), false);
+                const Anchor start = anchor_at(press_pos_, false);
+                if (drag_ == Drag::Handle && handle_ >= 0 && handle_ < dr.anchors.size()) {
+                    dr.anchors[handle_] = anchor_at(e->pos(), magnet_ != bool(e->modifiers() & Qt::ShiftModifier));
+                } else {
+                    // Move along the shared axes: by bars (or bricks) in X and by price in Y.
+                    const double didx = index_at(e->pos().x()) - index_at(press_pos_.x());
+                    for (int k = 0; k < dr.anchors.size(); ++k) {
+                        dr.anchors[k] = drag_orig_.anchors[k];
+                        dr.anchors[k].price += now.price - start.price;
+                        dr.anchors[k].t = time_of_index(index_of_time(drag_orig_.anchors[k].t) + didx);
+                    }
+                }
+            }
+            invalidate();
+            break;
+        }
+        case Drag::None:
+            if (tool_ != DrawTool::None && !pending_.isEmpty()) invalidate();
+            else {
+                bool on_sep = false;
+                for (int i = 1; i < panes_.size(); ++i)
+                    if (std::abs(e->pos().y() - panes_[i].plot.top()) <= 3) on_sep = true;
+                const auto part = legend_at(e->pos()).second;
+                const bool on_button = part == LegendPart::Eye || part == LegendPart::Settings || part == LegendPart::Remove;
+                if (tool_ == DrawTool::None)
+                    setCursor(on_button ? Qt::PointingHandCursor
+                              : on_sep  ? Qt::SplitVCursor
+                              : e->pos().x() >= width() - axis_w_ ? Qt::SizeVerCursor
+                                                                  : Qt::ArrowCursor);
+                update();
+            }
+            break;
+    }
+    if (!bars_.isEmpty()) {
+        const int idx = std::clamp(int(std::lround(index_at(e->pos().x()))), 0, int(bars_.size()) - 1);
+        Q_EMIT crosshair_moved(idx, times_.value(idx));
+    }
+}
+
+void ChartView::mouseReleaseEvent(QMouseEvent*) {
+    if ((drag_ == Drag::MoveDrawing || drag_ == Drag::Handle) && !selected_.isEmpty()) {
+        for (const auto& d : drawings_)
+            if (d.uid == selected_ && d.to_json() != drag_orig_.to_json()) Q_EMIT drawing_modified(d, drag_orig_);
+    }
+    drag_ = Drag::None;
+    if (tool_ == DrawTool::None) setCursor(Qt::ArrowCursor);
+}
+
+void ChartView::mouseDoubleClickEvent(QMouseEvent* e) {
+    if (e->pos().x() >= width() - axis_w_) {
+        if (Pane* pn = pane_at(e->pos())) {
+            pn->auto_scale = true;
+            invalidate();
+        }
+        return;
+    }
+    const QString hit = hit_drawing(e->pos(), nullptr);
+    if (!hit.isEmpty()) {
+        Q_EMIT drawing_edit_requested(hit);
+        return;
+    }
+    // An indicator's settings: double-click its legend row or one of its plotted lines.
+    const auto [item, part] = legend_at(e->pos());
+    if (part == LegendPart::Text) {
+        Q_EMIT item_settings_requested(item);
+        return;
+    }
+    const QString ind = hit_indicator_plot(e->pos());
+    if (!ind.isEmpty()) Q_EMIT item_settings_requested(ind);
+}
+
+void ChartView::zoom(double factor, double anchor_x) {
+    if (anchor_x < 0) anchor_x = width() - axis_w_;
+    const double idx = index_at(anchor_x);
+    spacing_ = std::clamp(spacing_ * factor, 1.0, 60.0);
+    // Keep the bar under the anchor fixed.
+    const double right = width() - axis_w_;
+    right_offset_ = (right - anchor_x - spacing_ / 2.0) / spacing_ - (bars_.size() - 1 - idx);
+    invalidate();
+    Q_EMIT view_changed();
+    if (index_at(0) < 20 && backfill_timer_.elapsed() > 1500) {
+        backfill_timer_.restart();
+        Q_EMIT needs_backfill();
+    }
+}
+
+void ChartView::wheelEvent(QWheelEvent* e) {
+    const double steps = e->angleDelta().y() / 120.0;
+    const QPointF pos = e->position();
+    if (pos.x() >= width() - axis_w_ || (e->modifiers() & Qt::ControlModifier)) {
+        if (Pane* pn = pane_at(pos.toPoint())) {
+            pn->auto_scale = false;
+            const double mid = value_at(*pn, pos.y());
+            const double f = std::pow(0.9, steps);
+            pn->min = mid - (mid - pn->vmin) * f;
+            pn->max = mid + (pn->vmax - mid) * f;
+            invalidate();
+        }
+        return;
+    }
+    if (e->modifiers() & Qt::ShiftModifier) {
+        right_offset_ -= steps * 5;
+        invalidate();
+        return;
+    }
+    zoom(std::pow(1.15, steps), pos.x());
+}
+
+void ChartView::keyPressEvent(QKeyEvent* e) {
+    switch (e->key()) {
+        case Qt::Key_Plus:
+        case Qt::Key_Equal: zoom(1.2); break;
+        case Qt::Key_Minus: zoom(1 / 1.2); break;
+        case Qt::Key_Left:
+            right_offset_ -= 5;
+            invalidate();
+            if (index_at(0) < 20) Q_EMIT needs_backfill();
+            break;
+        case Qt::Key_Right:
+            right_offset_ += 5;
+            invalidate();
+            break;
+        case Qt::Key_End: reset_axes(); break;
+        case Qt::Key_Escape:
+            if (tool_ != DrawTool::None) set_tool(DrawTool::None);
+            selected_.clear();
+            invalidate();
+            break;
+        case Qt::Key_Delete:
+            if (!selected_.isEmpty() && !drawings_ro_) {
+                const QString uid = selected_;
+                selected_.clear();
+                Q_EMIT drawing_deleted(uid);
+            }
+            break;
+        default: QWidget::keyPressEvent(e);
+    }
+}
+
+void ChartView::leaveEvent(QEvent*) {
+    mouse_in_ = false;
+    update();
+}
+
+void ChartView::contextMenuEvent(QContextMenuEvent* e) {
+    QString layer;
+    const QString hit = hit_drawing(e->pos(), nullptr);
+    if (!hit.isEmpty()) {
+        selected_ = hit;
+        invalidate();
+        layer = "drawing:" + hit;
+    }
+    Q_EMIT context_menu(e->globalPos(), layer);
+}
+
+void ChartView::scroll_to_latest() {
+    right_offset_ = 5;
+    invalidate();
+    Q_EMIT view_changed();
+}
+
+void ChartView::reset_axes() {
+    spacing_ = kDefaultSpacing;  // zoom 1
+    right_offset_ = 5;           // the latest bar at the right, with the usual margin
+    for (auto& p : panes_) {
+        p.auto_scale = true;     // panes with a fixed scale (e.g. RSI 0-100) keep it
+        if (p.id == 0) p.fit = kResetFit;  // visible bars in the centre 75% of the main pane
+    }
+    invalidate();
+    Q_EMIT view_changed();
+    if (index_at(0) < 20 && backfill_timer_.elapsed() > 1500) {
+        backfill_timer_.restart();
+        Q_EMIT needs_backfill();
+    }
+}
+
+void ChartView::go_to_time(Millis t) {
+    if (times_.isEmpty()) return;
+    auto it = std::lower_bound(times_.begin(), times_.end(), t);
+    const int i = std::clamp(int(it - times_.begin()), 0, int(times_.size()) - 1);
+    // Centre the bar.
+    const double visible = (width() - axis_w_) / spacing_;
+    right_offset_ = visible / 2.0 - (times_.size() - 1 - i);
+    invalidate();
+    if (i < 20) Q_EMIT needs_backfill();
+}
+
+QJsonObject ChartView::view_state() const {
+    QJsonArray ps;
+    for (const auto& p : panes_)
+        ps.append(QJsonObject{{"id", p.id}, {"weight", p.weight}, {"auto", p.auto_scale}, {"fit", p.fit}, {"log", p.log}, {"min", p.min}, {"max", p.max}});
+    return QJsonObject{{"spacing", spacing_}, {"panes", ps}};
+}
+
+void ChartView::restore_view_state(const QJsonObject& o) {
+    spacing_ = std::clamp(o["spacing"].toDouble(kDefaultSpacing), 1.0, 60.0);
+    for (const auto& v : o["panes"].toArray()) {
+        const auto j = v.toObject();
+        const int id = j["id"].toInt();
+        Pane* p = pane(id);
+        if (!p) {
+            panes_.push_back(Pane{id, 1.0});
+            p = &panes_.back();
+        }
+        p->weight = j["weight"].toDouble(p->weight);
+        p->auto_scale = j["auto"].toBool(true);
+        p->fit = std::clamp(j["fit"].toDouble(0), 0.0, 1.0);
+        p->log = j["log"].toBool(false);
+        p->min = j["min"].toDouble();
+        p->max = j["max"].toDouble();
+    }
+    invalidate();
+}
+
+}  // namespace swa::chart

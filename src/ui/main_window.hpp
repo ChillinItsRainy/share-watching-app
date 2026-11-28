@@ -1,0 +1,97 @@
+// SPDX-License-Identifier: Apache-2.0
+// swa_ui: the main window (ADS dock manager, up to 8 chart windows, the Watchlist / Portfolio / Trigger events windows, menus, status bar).
+#pragma once
+
+#include <QHash>
+#include <QMainWindow>
+#include <QPointer>
+#include <QTimer>
+
+#include "hub/hub.hpp"
+#include "ui/app_context.hpp"
+#include "ui/panels.hpp"
+
+namespace ads {
+class CDockManager;
+class CDockWidget;
+}  // namespace ads
+
+class QLabel;
+class QAction;
+
+namespace swa::ui {
+
+class ChartWindow;
+class ScriptEditor;
+
+class MainWindow : public QMainWindow {
+    Q_OBJECT
+public:
+    static constexpr int kMaxWindows = 8;
+    explicit MainWindow(AppContext& ctx, QWidget* parent = nullptr);
+    ~MainWindow() override;
+
+    ChartWindow* new_chart_window(const QString& symbol = {}, const QString& id = {});
+    void apply_layout_preset(const QString& preset);
+    // Gives the chart windows that share a splitter equal sizes (layout presets call it).
+    void equalise_chart_splitters();
+    void restore_workspace(const QString& name = "__autosave__");
+    void save_workspace(const QString& name = "__autosave__");
+    void open_script(const QString& script_id);
+    ScriptEditor* script_editor();
+    QVector<ChartWindow*> chart_windows() const;
+    void set_build_status(const QString& s);
+    void set_theme(const QString& theme);
+    ChartWindow* active_window() const;
+    // The Watchlist, Portfolio and Trigger events windows: dock windows of their own that move,
+    // tab, float and close independently. show_panels opens (or closes) all three.
+    void show_panels(bool on);
+    QVector<ads::CDockWidget*> panel_docks() const { return {watchlist_dock_, portfolio_dock_, triggers_dock_}; }
+    void save_workspace_as();           // every window and its layers, under a name
+    void load_workspace_interactive();  // the reverse
+
+protected:
+    void closeEvent(QCloseEvent* e) override;
+
+private:
+    void build_menus();
+    void build_panels();
+    // Puts the given panel windows in their default places: a column on the right, stacked.
+    void dock_panels_default(const QVector<ads::CDockWidget*>& panels);
+    void update_new_action();
+    void show_plan(const hub::PlanFeatures& f);
+    void schedule_save();
+    void remove_chart_window(ChartWindow* w);
+    void link_symbol(ChartWindow* from, int group, const Instrument& in);
+
+    AppContext& ctx_;
+    ads::CDockManager* docks_{nullptr};
+    QString ads_sheet_;  // the docking library's default stylesheet
+    ads::CDockWidget* watchlist_dock_{nullptr};
+    ads::CDockWidget* portfolio_dock_{nullptr};
+    ads::CDockWidget* triggers_dock_{nullptr};
+    ads::CDockWidget* editor_dock_{nullptr};
+    QHash<QString, ads::CDockWidget*> chart_docks_;
+    QHash<QString, ChartWindow*> charts_;
+    QPointer<ChartWindow> active_;
+    ScriptEditor* editor_{nullptr};
+    WatchlistPanel* watchlist_{nullptr};
+    PortfolioPanel* portfolio_{nullptr};
+    TriggerEventsPanel* triggers_{nullptr};
+    QAction* new_action_{nullptr};
+    QLabel* feed_label_{nullptr};
+    QLabel* budget_label_{nullptr};
+    QLabel* source_label_{nullptr};
+    QLabel* build_label_{nullptr};
+    hub::Subscription budget_sub_;
+    hub::Subscription feed_sub_;
+    QLabel* plan_label_{nullptr};  // what the market-data plan allows
+    hub::Subscription plan_sub_;
+    hub::PlanFeatures last_plan_;
+    QTimer save_timer_;
+    bool restoring_{false};
+    int counter_{0};
+    QString last_workspace_;
+};
+
+}  // namespace swa::ui

@@ -1,0 +1,24 @@
+# Build trees and IDE files
+/build*/
+/out/
+CMakeUserPresets.json
+*.user
+.vs/
+.vscode/
+compile_commands.json
+
+# Never commit market data, user data, logs or keys (design §18)
+*.db
+*.db-journal
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+logs/
+*.log
+*.log.[0-9]
+.env
+.env.*
+*.pem
+*.key
+secrets*.json

@@ -1,0 +1,8 @@
+{
+  "id": "swa.rsi",
+  "version": 1,
+  "name": "RSI",
+  "profile": "indicator",
+  "builtin": true,
+  "target": "swa_rsi"
+}

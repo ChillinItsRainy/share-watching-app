@@ -1,0 +1,219 @@
+// SPDX-License-Identifier: Apache-2.0
+// swa_ui: a chart window (dockable, up to eight) and its layer manager (design §8–§15).
+#pragma once
+
+#include <QJsonObject>
+#include <QPointer>
+#include <QTimer>
+#include <QWidget>
+
+#include <functional>
+
+#include "base/types.hpp"
+#include "chart/chart_view.hpp"
+#include "hub/hub.hpp"
+#include "ui/app_context.hpp"
+#include "ui/dialogs.hpp"
+#include "ui/panels.hpp"
+
+class QLineEdit;
+class QComboBox;
+class QToolButton;
+class QLabel;
+class QTreeWidget;
+class QSplitter;
+class QMenu;
+class QJsonArray;
+
+namespace swa::ui {
+
+class ChartWindow;
+
+// Layer manager: layers (top level, in z-order) and what each holds (indicators, triggers or
+// drawings). Clicking a layer makes it the target for new items of its kind.
+class LayerManager : public QWidget {
+    Q_OBJECT
+public:
+    LayerManager(ChartWindow* w, QWidget* parent = nullptr);
+    void refresh();
+    void set_dirty(bool dirty);
+
+private:
+    QWidget* layer_row(const chart::LayerState& l);
+    QWidget* item_row(const chart::LayerState& l, const chart::LayerItem& it);
+    QWidget* drawing_row(const chart::LayerState& l, const chart::Drawing& d);
+    QMenu* move_menu(QWidget* parent, chart::LayerKind kind, const QString& from_layer, const std::function<void(QString)>& to);
+
+    ChartWindow* w_;
+    QTreeWidget* tree_;
+    QToolButton* save_;
+};
+
+QIcon layer_icon(const QString& id, const QColor& c = QColor(41, 98, 255));
+QStringList layer_icon_ids();
+
+class ChartWindow : public QWidget {
+    Q_OBJECT
+public:
+    ChartWindow(AppContext& ctx, const QString& id, QWidget* parent = nullptr);
+    ~ChartWindow() override;
+    const QString& id() const { return id_; }
+    QString title() const;
+    chart::ChartView* view() const { return view_; }
+
+    // Changing the symbol loads that symbol's saved setup (or the default setup). Returns false if
+    // the user cancelled because of unsaved changes. Restoring a workspace keeps its own layers.
+    bool set_instrument(const Instrument& in, bool load_setup = true);
+    Instrument instrument() const { return in_; }
+    void set_interval(Interval iv);
+    Interval interval() const { return iv_; }
+    int link_group() const { return link_; }
+    void set_link_group(int g);
+    void set_chart_type(chart::ChartType t);
+    void set_base_mode(bool on);
+    void go_to_time(Millis t);
+    void set_theme(const chart::Theme& t);
+
+    QJsonObject state() const;
+    void restore(const QJsonObject& o);
+
+    // Layers (design §10). Each Indicator layer holds indicators, each Trigger layer holds triggers
+    // and each Drawings layer holds drawings. All operations are undoable.
+    const QVector<chart::LayerState>& layers() const { return model_; }
+    const QVector<chart::Drawing>& drawings() const;
+    chart::LayerState* layer(const QString& layer_id);
+    chart::LayerItem* item(const QString& item_id, chart::LayerState** owner = nullptr);
+    QString active_layer(chart::LayerKind kind) const { return active_.value(int(kind)); }
+    void set_active_layer(const QString& layer_id);
+    void change(const std::function<void()>& f, bool reattach = false);  // undo point + apply
+    void change_live(const std::function<void()>& f);                    // e.g. opacity drag
+    void push_undo();
+
+    QString add_layer(chart::LayerKind kind, const QString& name = {});
+    void add_layer_interactive(chart::LayerKind kind);
+    void add_indicator(const QString& script_id, const QJsonObject& inputs = {}, const QString& layer_id = {});
+    void add_trigger(const QString& layer_id = {});
+    // A Fill item in an indicator layer: shades between a centre and an outlier line (or level).
+    void add_fill(const QString& layer_id = {});
+    // Every plotted line and level of the window's indicators, for Fill items.
+    QVector<FillLineChoice> fill_line_choices() const;
+    void remove_layer(const QString& layer_id);
+    void duplicate_layer(const QString& layer_id);
+    void move_layer(const QString& layer_id, int dz);
+
+    void remove_item(const QString& item_id);
+    void duplicate_item(const QString& item_id);
+    void move_item_to_layer(const QString& item_id, const QString& layer_id);
+    void move_item_to_pane(const QString& item_id, bool new_pane);
+    // Settings > Inputs / Style / Visibility for an indicator (or the rule of a trigger). Changes are
+    // previewed live; OK keeps them as one undo step, Cancel restores the previous settings.
+    void edit_item_settings(const QString& item_id);
+    void edit_item_script(const QString& item_id);
+    void edit_volume_settings();
+    // The user's saved default ({inputs, style}) for new instances of a script; empty if none.
+    QJsonObject saved_indicator_default(const QString& script_id) const;
+    // The item's main input values for its legend and layer row, e.g. "14 close" for an EMA.
+    QString input_summary(const chart::LayerItem& it) const;
+
+    void edit_drawing(const QString& uid);
+    void duplicate_drawing(const QString& uid);
+    void delete_drawing(const QString& uid);
+    void move_drawing_to_layer(const QString& uid, const QString& layer_id);
+
+    // Setups: the window's chart settings and layers. Save stores the setup for the current symbol;
+    // the default setup is used for symbols without their own (it carries no drawings).
+    bool dirty() const { return dirty_; }
+    void save_symbol_setup();
+    void save_default_setup();
+    void load_default_setup();
+    QJsonObject setup(bool with_drawings) const;
+    void apply_setup(const QJsonObject& s);
+
+    void undo();
+    void redo();
+    QString study_uid(const QString& item_id) const { return id_ + ":" + item_id; }
+    AppContext& ctx() { return ctx_; }
+    void scripts_reloaded(const QString& script_id);
+
+Q_SIGNALS:
+    void symbol_chosen(int link_group, swa::Instrument in);
+    void interval_chosen(int link_group, swa::Interval iv);
+    void title_changed(QString title);
+    void trigger_event(swa::ui::TriggerEvent e);
+    void state_changed();
+    void focused(swa::ui::ChartWindow* w);
+
+protected:
+    bool eventFilter(QObject* o, QEvent* e) override;
+
+private:
+    void build_toolbar(QWidget* bar);
+    void open_series();
+    void close_series();
+    void attach_studies();
+    void attach_study(const chart::LayerItem& it);
+    void detach_studies();
+    void apply_layers(bool reattach, bool refresh_panel = true);
+    void set_dirty(bool d);
+    QJsonArray layers_json(bool with_drawings) const;
+    void load_layers_json(const QJsonArray& a);
+    void factory_setup();
+    void load_setup_for(const Instrument& in);
+    bool confirm_discard(const Instrument& next);
+    QString target_layer(chart::LayerKind kind, const QString& requested);
+    int next_z(chart::LayerKind kind) const;
+    QVector<PlotChoice> plot_choices(QVector<QPair<QString, QString>>* alerts) const;
+    void update_badges();
+    void update_empty_hint();  // tells an empty chart why it is empty (demo mode, no key, limit, error)
+    // Locks out what the plan lacks: intraday intervals (switching to daily) and extended hours.
+    void apply_plan(const hub::PlanFeatures& f);
+    bool intraday_locked() const { return plan_.lacks(&hub::PlanFeatures::intraday); }
+    void on_series(const SeriesKey& k, bool revised);
+    void check_triggers();
+    void choose_symbol();
+    void chart_settings();
+    void context_menu(QPoint pos, const QString& what);
+    SeriesKey key() const;
+    chart::StudyView study_view(const QString& item_id) const;
+
+    AppContext& ctx_;
+    QString id_;
+    Instrument in_;
+    Interval iv_{Interval::D1};
+    SessionMode session_{SessionMode::Regular};
+    AdjustMode adjust_{AdjustMode::Raw};
+    CurrencyMode currency_{CurrencyMode::Actual};
+    int link_{0};
+    bool series_open_{false};
+    SeriesKey open_key_;
+    chart::ChartView* view_;
+    LayerManager* layers_panel_;
+    QSplitter* split_;
+    QLineEdit* symbol_;
+    QComboBox* interval_;
+    QToolButton* type_btn_;
+    QToolButton* currency_btn_;
+    QToolButton* session_btn_;
+    QToolButton* link_btn_;
+    QToolButton* layers_btn_;
+    QToolButton* draw_btn_;
+    QLabel* status_;
+    hub::Subscription live_demand_;
+    hub::Subscription feed_sub_;
+    hub::Subscription plan_sub_;
+    hub::Subscription budget_sub_;
+    QString last_fetch_error_;
+    bool budget_exhausted_{false};
+    hub::PlanFeatures plan_;  // what the market-data plan allows (intraday may be locked out)
+    QString feed_state_;
+    QTimer repaint_;
+    bool repaint_pending_{false};
+    QVector<chart::LayerState> model_;  // the window's layers; view_->layers() is the flattened render list
+    QHash<int, QString> active_;        // LayerKind -> layer receiving new items
+    bool dirty_{false};                 // changed since the setup was loaded or saved
+    QVector<QJsonArray> undo_, redo_;
+    QHash<QString, int> trigger_seen_;  // trigger item -> last confirmed bar count checked
+    QPointer<QWidget> settings_dialog_;
+};
+
+}  // namespace swa::ui

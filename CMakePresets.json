@@ -1,0 +1,21 @@
+{
+  "version": 6,
+  "configurePresets": [
+    {
+      "name": "default",
+      "displayName": "Ninja Release",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build",
+      "cacheVariables": { "CMAKE_BUILD_TYPE": "Release", "SWA_BUILD_APP": "ON", "SWA_BUILD_TESTS": "ON" }
+    },
+    {
+      "name": "framework-only",
+      "displayName": "NTF framework and tests only (no Qt)",
+      "inherits": "default",
+      "binaryDir": "${sourceDir}/build-framework",
+      "cacheVariables": { "SWA_BUILD_APP": "OFF" }
+    }
+  ],
+  "buildPresets": [ { "name": "default", "configurePreset": "default" } ],
+  "testPresets": [ { "name": "default", "configurePreset": "default", "output": { "outputOnFailure": true } } ]
+}

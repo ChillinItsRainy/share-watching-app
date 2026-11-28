@@ -1,0 +1,86 @@
+# SPDX-License-Identifier: Apache-2.0
+# Builds the built-in indicators into <BIN>/share/swa/plugins for PCs without a C++ toolchain.
+#
+#   cmake -DBIN=<bin> -DWORK=<build dir> -DCXX=<c++ compiler> [-DCC=<c compiler>] -DMAKE=<ninja>
+#         -P bundle_plugins.cmake
+#
+# Each indicator is configured and built exactly as the app's BuildService does it (the user
+# indicator pipeline): its own CMake project from <BIN>/share/swa/indicators, against the SDK in
+# <BIN>/sdk, with Ninja. Build trees persist in WORK, so later runs only rebuild what changed.
+foreach(v BIN WORK CXX MAKE)
+  if(NOT DEFINED ${v} OR "${${v}}" STREQUAL "")
+    message(FATAL_ERROR "bundle_plugins: -D${v}=... is required")
+  endif()
+endforeach()
+
+set(src_root "${BIN}/share/swa/indicators")
+set(out "${BIN}/share/swa/plugins")
+set(sdk "${BIN}/sdk")
+if(NOT EXISTS "${sdk}/lib/cmake/TradingFramework/TradingFrameworkConfig.cmake")
+  message(FATAL_ERROR "bundle_plugins: no SDK at ${sdk}")
+endif()
+file(MAKE_DIRECTORY "${out}")
+
+# With -DSRC=<source indicators>, built-ins that no longer exist there (renamed or removed scripts)
+# are removed from the bundle, with their modules and build trees.
+if(DEFINED SRC AND IS_DIRECTORY "${SRC}")
+  file(GLOB bundled LIST_DIRECTORIES true "${src_root}/*")
+  foreach(d IN LISTS bundled)
+    get_filename_component(name "${d}" NAME)
+    if(IS_DIRECTORY "${d}" AND NOT EXISTS "${SRC}/${name}/CMakeLists.txt")
+      message(STATUS "bundle_plugins: removing ${name} (no longer a built-in)")
+      file(REMOVE_RECURSE "${d}" "${WORK}/${name}")
+      file(GLOB stale "${out}/${name}.ntfplugin.*")
+      if(stale)
+        file(REMOVE ${stale})
+      endif()
+    endif()
+  endforeach()
+endif()
+
+# The compiler's own directory first on PATH (its assembler, linker and resource compiler).
+get_filename_component(cxx_dir "${CXX}" DIRECTORY)
+if(WIN32 OR CMAKE_HOST_WIN32)
+  set(ENV{PATH} "${cxx_dir};$ENV{PATH}")
+else()
+  set(ENV{PATH} "${cxx_dir}:$ENV{PATH}")
+endif()
+
+file(GLOB dirs LIST_DIRECTORIES true "${src_root}/*")
+set(count 0)
+foreach(d IN LISTS dirs)
+  if(NOT EXISTS "${d}/CMakeLists.txt")
+    continue()
+  endif()
+  get_filename_component(name "${d}" NAME)
+  set(b "${WORK}/${name}")
+  if(NOT EXISTS "${b}/build.ninja")
+    set(args -S "${d}" -B "${b}" -G Ninja -DCMAKE_BUILD_TYPE=Release "-DCMAKE_PREFIX_PATH=${sdk}"
+             "-DCMAKE_CXX_COMPILER=${CXX}" "-DCMAKE_MAKE_PROGRAM=${MAKE}" "-DSWA_PLUGIN_TARGET=${name}")
+    if(CC)
+      list(APPEND args "-DCMAKE_C_COMPILER=${CC}")
+    endif()
+    execute_process(COMMAND "${CMAKE_COMMAND}" ${args} RESULT_VARIABLE rc OUTPUT_VARIABLE log ERROR_VARIABLE log)
+    if(rc)
+      message(FATAL_ERROR "bundle_plugins: configuring ${name} failed:\n${log}")
+    endif()
+  endif()
+  execute_process(COMMAND "${CMAKE_COMMAND}" --build "${b}" RESULT_VARIABLE rc OUTPUT_VARIABLE log ERROR_VARIABLE log)
+  if(rc)
+    message(FATAL_ERROR "bundle_plugins: building ${name} failed:\n${log}")
+  endif()
+  file(GLOB module "${b}/${name}.ntfplugin.*")
+  list(FILTER module EXCLUDE REGEX "\\.(a|lib|exp|rc)$")
+  if(NOT module)
+    message(FATAL_ERROR "bundle_plugins: ${name} produced no ${name}.ntfplugin module in ${b}")
+  endif()
+  foreach(m IN LISTS module)
+    get_filename_component(fn "${m}" NAME)
+    file(COPY_FILE "${m}" "${out}/${fn}" ONLY_IF_DIFFERENT)
+  endforeach()
+  math(EXPR count "${count} + 1")
+endforeach()
+if(count EQUAL 0)
+  message(FATAL_ERROR "bundle_plugins: no indicator projects in ${src_root}")
+endif()
+message(STATUS "bundle_plugins: ${count} built-in indicator modules in ${out}")

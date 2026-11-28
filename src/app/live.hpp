@@ -1,0 +1,164 @@
+// SPDX-License-Identifier: Apache-2.0
+// swa_app: provider adapters and live-demand coordination (composition layer).
+#pragma once
+
+#include <QHash>
+#include <QObject>
+#include <QSet>
+#include <QTimer>
+
+#include "eodhd/eodhd.hpp"
+#include "history/history.hpp"
+#include "hub/hub.hpp"
+#include "market/market.hpp"
+#include "store/stores.hpp"
+
+namespace swa::app {
+
+class EodhdHistoryProvider final : public market::IHistoryProvider {
+public:
+    EodhdHistoryProvider(eodhd::EodhdClient& client, market::MarketCalendar& cal) : client_(client), cal_(cal) {}
+    QString id() const override { return "eodhd"; }
+    bool available() const override { return client_.planner().has_key(); }
+    bool supports(SourceInterval) const override { return true; }
+    int max_range_days(SourceInterval iv) const override { return eodhd::EodhdClient::max_range_days(iv); }
+    void fetch(const Instrument& in, SourceInterval iv, Millis from, Millis to, int priority,
+               std::function<void(market::FetchResult)> done) override;
+    void fetch_splits(const Instrument& in, std::function<void(QVector<QPair<QString, double>>)> done) override;
+
+private:
+    eodhd::EodhdClient& client_;
+    market::MarketCalendar& cal_;
+};
+
+class EodhdSymbolProvider final : public market::ISymbolProvider {
+public:
+    explicit EodhdSymbolProvider(eodhd::EodhdClient& client) : client_(client) {}
+    bool available() const override { return client_.planner().has_key(); }
+    void search(const QString& q, int limit, std::function<void(QVector<Instrument>)> done) override;
+    void exchange_symbols(const QString& exchange, std::function<void(QVector<Instrument>)> done) override;
+
+private:
+    eodhd::EodhdClient& client_;
+};
+
+// WebSocket slots for the highest-priority demands; the rest are polled through /real-time.
+// Without real-time streaming on the account every demand is polled; without delayed quotes
+// nothing is polled either (prices then come from stored bars only).
+class EodhdLiveProvider final : public QObject, public market::ILiveProvider {
+    Q_OBJECT
+public:
+    // With a calendar, streamed symbols that deliver nothing while their market is open fall
+    // back to polling (an authorised stream may still carry only some symbols, as with test keys).
+    EodhdLiveProvider(hub::DataHub& hub, eodhd::EodhdClient& client, history::QuoteService& quotes,
+                      market::MarketCalendar* cal = nullptr, QString ws_base = eodhd::kWsBase, QObject* parent = nullptr);
+    // How long a streamed symbol may stay silent while its market is open (default 3 minutes),
+    // and how often that is checked (default 30 s).
+    void set_silence_check(int silence_ms, int interval_ms);
+    QSet<QString> silent_symbols() const { return silent_; }  // "stream:symbol", polled instead
+    void set_api_key(const QString& key);
+    void set_slots(int n) { alloc_.set_slots(n); }
+    void set_poll_seconds(int s);
+    int poll_seconds() const { return poll_.interval() / 1000; }
+    // Whether real-time streams may be used; re-allocates the current demands.
+    void set_websockets_available(bool on);
+    void set_polling_available(bool on);
+    void set_demands(const QVector<QPair<Instrument, int>>& instruments, const QVector<QPair<QString, int>>& fx) override;
+    void shutdown() { ws_.shutdown(); }
+
+Q_SIGNALS:
+    void websocket_refused(QString reason);
+    void symbols_fell_back(QStringList slots);  // moved from the stream to polling
+
+private:
+    void poll();
+    void publish_mode();
+    void check_silent();
+    bool market_open(const QString& exchange, qint64 now) const;
+    market::MarketCalendar* cal_{nullptr};
+    QTimer watch_;
+    int silence_ms_{180000};
+    QHash<QString, qint64> stream_since_;    // slot -> when its silence clock (re)started
+    QHash<QString, QString> slot_exchange_;  // slot -> exchange, for market hours
+    QSet<QString> silent_;
+    hub::DataHub& hub_;
+    eodhd::EodhdClient& client_;
+    history::QuoteService& quotes_;
+    eodhd::WsManager ws_;
+    eodhd::SubscriptionAllocator alloc_;
+    QTimer poll_;
+    QHash<QString, InstrumentId> delayed_symbols_;  // REST symbol -> instrument (0 for FX pairs)
+    QVector<QPair<Instrument, int>> last_instruments_;
+    QVector<QPair<QString, int>> last_fx_;
+    bool ws_on_{false};  // off until the account is known to allow streaming
+    bool polling_on_{true};
+};
+
+// What the EODHD account allows (design §5.1), learnt at no API cost and kept per key:
+//   real-time streaming   a WebSocket test at every start; a refusal from a live stream
+//   intraday, delayed quotes, end-of-day prices
+//                         the account's feed list (intraday), the first answer from each
+//                         endpoint (allowed), and refusals (403): the first one for a US symbol,
+//                         which every plan with the feature covers, or a second one for any symbol
+// It applies the result (streams or polling, intraday requests on or off) and publishes it on
+// hub::PlanTopic for the UI to lock out what the plan lacks.
+class PlanMonitor : public QObject {
+    Q_OBJECT
+public:
+    using ProbeDone = std::function<void(eodhd::WsProbeResult, QString)>;
+    using Probe = std::function<void(const QString& key, ProbeDone done)>;
+    PlanMonitor(hub::DataHub& hub, store::UserStore& user, eodhd::RequestPlanner& planner, EodhdLiveProvider& live,
+                history::HistoryService& history, QObject* parent = nullptr);
+    void set_probe(Probe p) { probe_ = std::move(p); }  // tests replace the network test
+    // Loads what is known for this key, applies it and tests the real-time stream.
+    void start(const QString& api_key);
+    const hub::PlanFeatures& features() const { return f_; }
+    // The WebSocket test has finished and the account was read (or could not be).
+    bool settled() const { return probe_done_ && user_done_; }
+
+Q_SIGNALS:
+    void changed();
+
+private:
+    void set(hub::Availability hub::PlanFeatures::*f, QString hub::PlanFeatures::*note, hub::Availability v, const QString& why);
+    void on_denied(const QString& what, const QString& path);
+    void on_confirmed(const QString& what);
+    void on_user_synced();
+    void run_probe();
+    void apply();
+    void save() const;
+    void load();
+    hub::DataHub& hub_;
+    store::UserStore& user_;
+    eodhd::RequestPlanner& planner_;
+    EodhdLiveProvider& live_;
+    history::HistoryService& history_;
+    Probe probe_;
+    QString key_, key_hash_;
+    hub::PlanFeatures f_;
+    QHash<QString, int> refusals_;
+    QTimer retry_;
+    bool probe_done_{false}, user_done_{false};
+};
+
+// Turns hub subscription demand into provider demand (design §4.4: subscriptions drive demand).
+class LiveCoordinator : public QObject {
+    Q_OBJECT
+public:
+    LiveCoordinator(hub::DataHub& hub, market::InstrumentMaster& master, history::LiveBarBuilder& builder,
+                    market::ILiveProvider* provider, QObject* parent = nullptr);
+    ~LiveCoordinator() override;  // stops listening: services destroyed later still drop demands
+    void set_provider(market::ILiveProvider* p) { provider_ = p; }
+
+private:
+    void apply();
+    hub::DataHub& hub_;
+    market::InstrumentMaster& master_;
+    history::LiveBarBuilder& builder_;
+    market::ILiveProvider* provider_;
+    QHash<QString, int> demand_;  // kind|key -> best priority
+    QSet<InstrumentId> tracked_;
+    QTimer debounce_;
+};
+
+}  // namespace swa::app

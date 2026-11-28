@@ -1,0 +1,31 @@
+# Third-party notices
+
+Share Watching App (SWA) is licensed under the Apache License 2.0. It uses the components below.
+No GPL, AGPL or SSPL code is used (design §3.3). LGPL components are linked dynamically only.
+
+| Component | Version | Licence | How it is used |
+|---|---|---|---|
+| Qt (Core, Gui, Widgets, Network, WebSockets, Concurrent, Svg) | 6.8.3 | LGPL-3.0 | Dynamically linked DLLs deployed next to the executable by `windeployqt`. Users may replace them. Source: https://download.qt.io |
+| Qt Advanced Docking System (ADS) | 4.5.0 | LGPL-2.1 | Built from `third_party/ads` as a shared library (`libqtadvanceddocking-qt6.dll`), dynamically linked. **Modified:** `cmake/modules/Versioning.cmake` falls back to `ADS_VERSION` when no git metadata exists (vendored copy); the original licence is in `third_party/ads/LICENSE`. Source: https://github.com/githubuser0xFFFF/Qt-Advanced-Docking-System |
+| SQLite (amalgamation) | 3.54.1 | Public domain | Compiled into the application with WAL and FTS5. https://www.sqlite.org |
+| nlohmann/json | 3.12.0 | MIT | Header-only JSON library used by the NTF framework and the indicator SDK. Licence: `third_party/nlohmann/LICENSE.MIT` |
+| Catch2 (amalgamated) | 3.16.1 | BSL-1.0 | Test framework, tests only. Licence: `third_party/catch2/LICENSE.txt` |
+| IANA Time Zone Database (TZif files) | 2026f | Public domain | Bundled in `resources/tzdata`, taken from the Python `tzdata` package (Apache-2.0 packaging; data public domain). Licence file: `resources/tzdata/LICENSE` |
+| MinGW-w64 GCC runtime (libstdc++, libgcc, winpthreads) | GCC 13.1 (Qt toolchain) | GPL-3.0 with GCC Runtime Library Exception; winpthreads MIT/BSD | Runtime DLLs deployed with the application; linked statically into indicator plugin modules. The runtime exception permits this for any licence. |
+
+## Build tools (not distributed)
+
+CMake (BSD-3-Clause) and Ninja (Apache-2.0) build the application and the user's indicator
+scripts. The design calls for bundling them in release packages; their licences permit that.
+
+## Market data
+
+Market data comes from EODHD under the user's own subscription and API key and is cached only
+for the key holder's personal use. Neither the repository nor any package contains market data,
+API keys or recorded vendor responses. Demo mode uses synthetic data generated at run time and
+labelled as synthetic.
+
+## Clean-room statement
+
+The code was written for this project. No code was copied from the projects surveyed in
+`open_source_market_apps_analysis.md` (several are AGPL-3.0, GPL or EPL).

@@ -1,0 +1,16 @@
+# SPDX-License-Identifier: Apache-2.0
+# CMake package for the NTF indicator SDK.
+include_guard(GLOBAL)
+include(CMakeFindDependencyMacro)
+find_dependency(Threads)
+include("${CMAKE_CURRENT_LIST_DIR}/TradingFrameworkTargets.cmake")
+include("${CMAKE_CURRENT_LIST_DIR}/NtfStudyPlugin.cmake")
+
+set(NTF_SDK_CXX_COMPILER_ID "@NTF_SDK_CXX_COMPILER_ID@")
+set(NTF_SDK_CXX_COMPILER_VERSION "@NTF_SDK_CXX_COMPILER_VERSION@")
+if(CMAKE_CXX_COMPILER_ID AND NOT CMAKE_CXX_COMPILER_ID STREQUAL NTF_SDK_CXX_COMPILER_ID)
+  message(WARNING "The prebuilt trading_core was built with ${NTF_SDK_CXX_COMPILER_ID} "
+                  "${NTF_SDK_CXX_COMPILER_VERSION}; this project uses ${CMAKE_CXX_COMPILER_ID}. "
+                  "Use the same toolchain as the SDK (the C ABI keeps the plugin independent of the host).")
+endif()
+set(TradingFramework_FOUND TRUE)

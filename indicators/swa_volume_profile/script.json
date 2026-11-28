@@ -1,0 +1,8 @@
+{
+  "id": "swa.volume_profile",
+  "version": 1,
+  "name": "Volume profile",
+  "profile": "indicator",
+  "builtin": true,
+  "target": "swa_volume_profile"
+}
