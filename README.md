@@ -3,22 +3,21 @@
 An open-source (Apache-2.0) native desktop application for watching and analysing shares, ETFs,
 forex and crypto, using **EODHD** as its data source.
 
+## Background and Future Development (if any)
+
 **This was primarilly a tinkering excercise to see what can be done in a weekend with a Claude Code Pro 
-account and an "EOD-IntraDay All World" subscription.
+account and an "EOD-IntraDay All World" subscription.**
 
-After this weekend I'm not planning on keeping up its development becuase it's burning through my Claude
+**After this weekend I'm not planning on keeping up its development becuase it's burning through my Claude
 Code limits (up to 52% of my weekly at 9pm on Sat) and the EODHD subscription is too much for a
-tinkering exercise.
+tinkering exercise.**
 
-That said, if it's useful enough for people to actually sign up to EODHD to use it, please use this
-affiliate link:
+**That said, if it's useful enough for people to actually sign up to EODHD to use it, please use this
+affiliate link:**
    eodhd.com?via=ChillinItsRainy
 
-If I get enough credits to add more EODHD months, I'll donate another week's worth of Claude Code limits
+**If I get enough credits to add more EODHD months, I'll donate another week's worth of Claude Code limits
 (and my time) to fixing any bugs or adding new features**
-
-Indicators are written in **C++** against the Native C++ Trading Framework (NTF), a scripting environment like other commercial scripting interfaces, and every built-in
-indicator is itself an editable script built by the same pipeline as yours.
 
 - Requirements trace: `docs/requirements-traceability.md`. Decisions: `docs/decisions/`.
 
@@ -49,8 +48,11 @@ indicator is itself an editable script built by the same pipeline as yours.
   Zoom and pan both axes (dragging moves the bars with the pointer: right shows earlier bars, down
   shows higher prices), use auto or manual scaling, and switch the price axis between actual and
   base currency. Layout presets give every window the same size.
-- **Indicators**: MA (SMA, EMA, SMMA, WMA or VWMA; offset; one line — add a second MA for a signal
-  line), VWAP (session, week, month, quarter, year, decade or century anchor;
+- **Indicators**: Indicators are written in **C++** against the Native C++ Trading Framework (NTF),
+  a scripting environment like other commercial scripting interfaces, and every built-in indicator
+  is itself an editable script built by the same pipeline as yours.
+  MA (SMA, EMA, SMMA, WMA or VWMA; offset; one line — add a second MA for a signal line), VWAP
+  (session, week, month, quarter, year, decade or century anchor;
   standard-deviation or percentage bands), ATR (RMA/SMA/EMA/WMA), RSI (one line, optional smoothing,
   editable levels, divergence), session open levels and volume profile (rows or ticks per row,
   up/down, total or delta, POC, value area). **Fill items** shade between any two lines or levels
