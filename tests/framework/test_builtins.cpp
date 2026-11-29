@@ -4,9 +4,13 @@
 #include <catch_amalgamated.hpp>
 
 #include <filesystem>
+#include <limits>
+#include <map>
 
 #include <trading/plugin/host.hpp>
 
+#include "swa_lsf/study.hpp"
+#include "swa_macd/study.hpp"
 #include "swa_rsi/study.hpp"
 #include "swa_session_open/study.hpp"
 #include "swa_ma/study.hpp"
@@ -288,4 +292,270 @@ TEST_CASE("plugin realtime updates replace the provisional bar", "[plugin]") {
     REQUIRE(v.size() == 2);
     CHECK(v[1] == Approx(3));  // sma(2) of 1 and 5
     CHECK_FALSE(m.provisional);
+}
+
+TEST_CASE("LSF fits a straight line over the last N bars of its source", "[builtin][lsf]") {
+    // A straight series: the fit is the series itself over the window.
+    std::vector<double> cs;
+    for (int i = 0; i < 50; ++i) cs.push_back(100 + 2.0 * i);
+    auto bars = ntf_test::closes(cs);
+    auto m = ntf_test::run_static<LsfStudy>(bars, R"({"length":20})");
+    REQUIRE(m.drawings.size() == 1);
+    const auto& line = m.drawings.begin()->second;
+    CHECK(line.type == chart::ObjectType::Line);
+    REQUIRE(line.points.size() == 2);
+    CHECK(line.points[0].time == bars[30].time_open);  // the window's first bar
+    CHECK(line.points[1].time == bars[49].time_open);  // the newest bar
+    CHECK(line.points[0].price == Approx(160.0));
+    CHECK(line.points[1].price == Approx(198.0));
+    CHECK(line.extension == 0);
+
+    // Scattered points: the ordinary least-squares answer.
+    // x = 0..4, y = 1, 3, 2, 5, 4: slope 0.8, intercept 1.4 -> 1.4 at the first bar, 4.6 at the last.
+    auto s = ntf_test::run_static<LsfStudy>(ntf_test::closes({9, 9, 1, 3, 2, 5, 4}), R"({"length":5})");
+    REQUIRE(s.drawings.size() == 1);
+    const auto& sl = s.drawings.begin()->second;
+    CHECK(sl.points[0].price == Approx(1.4));
+    CHECK(sl.points[1].price == Approx(4.6));
+
+    // The source input chooses the series: highs 1 above the closes move the line up by 1.
+    std::vector<data::Bar> hi;
+    for (int i = 0; i < 10; ++i) hi.push_back(ntf_test::bar(1700000000000LL + i * 60000LL, 10 + i, 11 + i, 9 + i, 10 + i, 100, 60000));
+    auto h = ntf_test::run_static<LsfStudy>(hi, R"({"length":10,"source":"high"})");
+    REQUIRE(h.drawings.size() == 1);
+    CHECK(h.drawings.begin()->second.points[1].price == Approx(20.0));
+
+    // A gap is left out of the fit but keeps its place: the line still runs through the other points.
+    auto g = bars;
+    g[45] = data::Bar::missing_slot(g[45].time_open, g[45].time_close);
+    auto gm = ntf_test::run_static<LsfStudy>(g, R"({"length":20})");
+    REQUIRE(gm.drawings.size() == 1);
+    CHECK(gm.drawings.begin()->second.points[0].price == Approx(160.0));
+    CHECK(gm.drawings.begin()->second.points[1].price == Approx(198.0));
+
+    // Style: colour, width, line style and extending to the right.
+    auto st = ntf_test::run_static<LsfStudy>(bars, R"({"length":20,"line_style":"dashed","width":3,"extend":true,"color":"#ff0000"})");
+    REQUIRE(st.drawings.size() == 1);
+    const auto& sd = st.drawings.begin()->second;
+    CHECK(sd.style == 2);      // NTF_LINE_DASHED (1-based)
+    CHECK(sd.extension == 2);  // right
+    CHECK(sd.line_width == Approx(3.0));
+
+    // Fewer bars than the window: the fit uses what there is.
+    auto few = ntf_test::run_static<LsfStudy>(ntf_test::closes({1, 2, 3}), R"({"length":100})");
+    REQUIRE(few.drawings.size() == 1);
+    CHECK(few.drawings.begin()->second.points[0].price == Approx(1.0));
+    CHECK(few.drawings.begin()->second.points[1].price == Approx(3.0));
+    // One bar: nothing to fit.
+    CHECK(ntf_test::run_static<LsfStudy>(ntf_test::closes({1}), R"({"length":10})").drawings.empty());
+}
+
+TEST_CASE("LSF through the plugin interface draws the same line", "[plugin][lsf]") {
+    const std::string path = std::string(NTF_TEST_PLUGIN_DIR) + "/test_swa_lsf.ntfplugin.dll";
+    REQUIRE(std::filesystem::exists(path));
+    auto mod = plugin::PluginModule::load(path, plugin::TrustDecision{true, "test"});
+    REQUIRE(mod);
+    CHECK(mod.value().name() == "swa.lsf");
+    std::vector<double> cs;
+    for (int i = 0; i < 30; ++i) cs.push_back(50 - 0.5 * i);
+    auto engine = Engine::create(EngineConfig{}).value();
+    auto prov = std::make_shared<ntf_test::VectorProvider>();
+    prov->bars = ntf_test::closes(cs);
+    REQUIRE(engine.add_market_data_provider(prov));
+    StudyConfig cfg;
+    cfg.data_context.provider_id = "test";
+    cfg.data_context.symbol = "TEST";
+    cfg.data_context.timeframe = Timeframe::minutes(1);
+    cfg.input_overrides_json = R"({"length": 10})";
+    auto h = plugin::create_plugin_study(engine, mod.value(), cfg);
+    REQUIRE(h);
+    auto model = engine.run_to_completion(h.value());
+    REQUIRE(model);
+    REQUIRE(model.value().drawings.size() == 1);
+    const auto& l = model.value().drawings.begin()->second;
+    REQUIRE(l.points.size() == 2);
+    CHECK(l.points[0].price == Approx(50 - 0.5 * 20));
+    CHECK(l.points[1].price == Approx(50 - 0.5 * 29));
+}
+
+namespace {
+// Plot ids by title, from the study's descriptor.
+std::map<std::string, std::uint64_t> plot_ids(const std::string& descriptor) {
+    std::map<std::string, std::uint64_t> ids;
+    auto d = chart::StudyDescriptor::from_json(Json::parse(descriptor));
+    REQUIRE(d);
+    for (const auto& p : d.value().plots) ids[p.title] = p.id.value();
+    return ids;
+}
+// Reference MACD: SMA-seeded EMAs, SMA signal.
+struct RefMacd {
+    std::vector<double> macd, signal, hist;
+};
+RefMacd ref_macd(const std::vector<double>& x, int fast, int slow, int sig) {
+    const double nan = std::numeric_limits<double>::quiet_NaN();
+    auto ema = [&](int n) {
+        std::vector<double> out(x.size(), nan);
+        double sum = 0;
+        for (std::size_t i = 0; i < x.size(); ++i) {
+            if (int(i) < n) {
+                sum += x[i];
+                if (int(i) == n - 1) out[i] = sum / n;
+            } else {
+                const double a = 2.0 / (n + 1);
+                out[i] = a * x[i] + (1 - a) * out[i - 1];
+            }
+        }
+        return out;
+    };
+    const auto f = ema(fast), s = ema(slow);
+    RefMacd r;
+    r.macd.assign(x.size(), nan);
+    r.signal.assign(x.size(), nan);
+    r.hist.assign(x.size(), nan);
+    for (std::size_t i = 0; i < x.size(); ++i) r.macd[i] = f[i] - s[i];
+    for (std::size_t i = 0; i < x.size(); ++i) {
+        if (i + 1 < std::size_t(sig) || std::isnan(r.macd[i + 1 - std::size_t(sig)])) continue;
+        double sum = 0;
+        for (int k = 0; k < sig; ++k) sum += r.macd[i - std::size_t(k)];
+        r.signal[i] = sum / sig;
+        r.hist[i] = r.macd[i] - r.signal[i];
+    }
+    return r;
+}
+std::vector<double> wave(int n) {
+    std::vector<double> cs;
+    for (int i = 0; i < n; ++i) cs.push_back(100 + 10 * std::sin(i / 6.0) + 0.05 * i);
+    return cs;
+}
+}  // namespace
+
+TEST_CASE("MACD: lines, signal and histogram match a reference; four colours; cross dots", "[builtin][macd]") {
+    const auto cs = wave(160);
+    std::string desc;
+    auto m = ntf_test::run_static<MacdStudy>(ntf_test::closes(cs), R"({"fast":12,"slow":26,"signal":9})", {}, "1m", &desc);
+    const auto ids = plot_ids(desc);
+    REQUIRE(ids.count("MACD"));
+    REQUIRE(ids.count("Signal Line"));
+    REQUIRE(ids.count("Histogram"));
+    REQUIRE(ids.count("Cross"));
+    REQUIRE(ids.count("0 Line"));
+    const auto ref = ref_macd(cs, 12, 26, 9);
+    const auto& mv = ntf_test::plot_values(m, ids.at("MACD"));
+    const auto& sv = ntf_test::plot_values(m, ids.at("Signal Line"));
+    const auto& hv = ntf_test::plot_values(m, ids.at("Histogram"));
+    REQUIRE(mv.size() == cs.size());
+    CHECK(std::isnan(mv[24]));  // the slow EMA needs 26 bars
+    CHECK(mv[25] == Approx(ref.macd[25]));
+    CHECK(std::isnan(sv[32]));
+    for (std::size_t i = 33; i < cs.size(); ++i) {
+        CHECK(mv[i] == Approx(ref.macd[i]).margin(1e-9));
+        CHECK(sv[i] == Approx(ref.signal[i]).margin(1e-9));
+        CHECK(hv[i] == Approx(ref.hist[i]).margin(1e-9));
+    }
+    // Histogram colours: rising/falling above/below zero.
+    const auto& hp = m.plots.at(ids.at("Histogram"));
+    REQUIRE(hp.colors.size() == cs.size());
+    int seen[4] = {0, 0, 0, 0};
+    for (std::size_t i = 34; i < cs.size(); ++i) {
+        const double h = hv[i], p = hv[i - 1];
+        std::uint32_t want = 0;
+        int which = 0;
+        if (h > 0 && h > p) want = Color::rgb(0, 255, 255).packed(), which = 0;
+        else if (h > 0 && h < p) want = Color::rgb(0, 0, 255).packed(), which = 1;
+        else if (h <= 0 && h < p) want = Color::rgb(255, 0, 0).packed(), which = 2;
+        else if (h <= 0 && h > p) want = Color::rgb(128, 0, 0).packed(), which = 3;
+        else continue;
+        CHECK(hp.colors[i] == want);
+        ++seen[which];
+    }
+    for (int c : seen) CHECK(c > 0);  // the wave goes through all four states
+    // MACD colour: lime at or above the signal, red below. Cross dots sit on the signal line.
+    const auto& mp = m.plots.at(ids.at("MACD"));
+    const auto& xv = ntf_test::plot_values(m, ids.at("Cross"));
+    int crosses = 0;
+    for (std::size_t i = 34; i < cs.size(); ++i) {
+        CHECK(mp.colors[i] == (mv[i] >= sv[i] ? Color::rgb(0, 255, 0) : Color::rgb(255, 0, 0)).packed());
+        const bool cross = (mv[i] - sv[i] > 0) != (mv[i - 1] - sv[i - 1] > 0);
+        if (cross) {
+            ++crosses;
+            CHECK(xv[i] == Approx(sv[i]));
+        } else {
+            CHECK(std::isnan(xv[i]));
+        }
+    }
+    CHECK(crosses >= 4);
+
+    // Display switches: no lines, no dots, one-colour histogram.
+    std::string d2;
+    auto off = ntf_test::run_static<MacdStudy>(ntf_test::closes(cs),
+                                               R"({"show_lines":false,"show_dots":false,"histogram_4_colors":false})", {}, "1m", &d2);
+    const auto ids2 = plot_ids(d2);
+    for (double v : ntf_test::plot_values(off, ids2.at("MACD"))) CHECK(std::isnan(v));
+    for (double v : ntf_test::plot_values(off, ids2.at("Cross"))) CHECK(std::isnan(v));
+    const auto& hp2 = off.plots.at(ids2.at("Histogram"));
+    CHECK(hp2.colors[100] == Color::rgb(128, 128, 128).packed());
+    CHECK(ntf_test::plot_values(off, ids2.at("Histogram"))[100] == Approx(ref.hist[100]).margin(1e-9));
+}
+
+TEST_CASE("MACD on a higher timeframe develops with the chart bars and ends each hour on the hourly values", "[builtin][macd]") {
+    // 15-minute bars, aligned to the hour (no session hours: clock-aligned buckets).
+    const std::int64_t t0 = 1700000000000LL / 3600000 * 3600000;
+    const auto hourly = wave(60);
+    std::vector<data::Bar> bars;
+    for (std::size_t hr = 0; hr < hourly.size(); ++hr)
+        for (int q = 0; q < 4; ++q) {
+            // Each hour's last quarter closes at the hourly close; the others nearby.
+            const double c = q == 3 ? hourly[hr] : hourly[hr] + (q - 1.5);
+            bars.push_back(ntf_test::bar(t0 + std::int64_t(hr) * 3600000 + q * 900000LL, c, c + 1, c - 1, c, 100, 900000));
+        }
+    std::string desc;
+    auto m = ntf_test::run_static<MacdStudy>(bars, R"({"timeframe":"60"})", {}, "15m", &desc);
+    const auto ids = plot_ids(desc);
+    const auto ref = ref_macd(hourly, 12, 26, 9);
+    const auto& mv = ntf_test::plot_values(m, ids.at("MACD"));
+    const auto& sv = ntf_test::plot_values(m, ids.at("Signal Line"));
+    REQUIRE(mv.size() == bars.size());
+    for (std::size_t hr = 34; hr < hourly.size(); ++hr) {
+        const std::size_t last = hr * 4 + 3;  // the hour's last quarter: the hour is complete
+        CHECK(mv[last] == Approx(ref.macd[hr]).margin(1e-9));
+        CHECK(sv[last] == Approx(ref.signal[hr]).margin(1e-9));
+        // Earlier quarters use only what had happened by then (the hour's close so far).
+        std::vector<double> sofar(hourly.begin(), hourly.begin() + std::ptrdiff_t(hr) + 1);
+        sofar.back() = hourly[hr] + (1 - 1.5);
+        CHECK(mv[hr * 4 + 1] == Approx(ref_macd(sofar, 12, 26, 9).macd[hr]).margin(1e-9));
+    }
+}
+
+TEST_CASE("MACD through the plugin interface matches the in-process study", "[plugin][macd]") {
+    const std::string path = std::string(NTF_TEST_PLUGIN_DIR) + "/test_swa_macd.ntfplugin.dll";
+    REQUIRE(std::filesystem::exists(path));
+    auto mod = plugin::PluginModule::load(path, plugin::TrustDecision{true, "test"});
+    REQUIRE(mod);
+    CHECK(mod.value().name() == "swa.macd");
+    const auto cs = wave(120);
+    auto engine = Engine::create(EngineConfig{}).value();
+    auto prov = std::make_shared<ntf_test::VectorProvider>();
+    prov->bars = ntf_test::closes(cs);
+    REQUIRE(engine.add_market_data_provider(prov));
+    StudyConfig cfg;
+    cfg.data_context.provider_id = "test";
+    cfg.data_context.symbol = "TEST";
+    cfg.data_context.timeframe = Timeframe::minutes(1);
+    auto h = plugin::create_plugin_study(engine, mod.value(), cfg);
+    REQUIRE(h);
+    auto model = engine.run_to_completion(h.value());
+    REQUIRE(model);
+    std::string desc;
+    auto local = ntf_test::run_static<MacdStudy>(ntf_test::closes(cs), "{}", {}, "1m", &desc);
+    const auto ids = plot_ids(desc);
+    for (const char* t : {"MACD", "Signal Line", "Histogram"}) {
+        const auto& a = ntf_test::plot_values(model.value(), ids.at(t));
+        const auto& b = ntf_test::plot_values(local, ids.at(t));
+        REQUIRE(a.size() == b.size());
+        for (std::size_t i = 0; i < a.size(); ++i) {
+            if (std::isnan(b[i])) CHECK(std::isnan(a[i]));
+            else CHECK(a[i] == Approx(b[i]));
+        }
+    }
+    CHECK(model.value().plots.at(ids.at("Histogram")).colors == local.plots.at(ids.at("Histogram")).colors);
 }

@@ -4,6 +4,7 @@
 // EODHD-shaped LocalApi (design §5.6, §6.3–6.6, §16).
 #pragma once
 
+#include <atomic>
 #include <QHash>
 #include <QJsonArray>
 #include <QJsonObject>
@@ -154,6 +155,10 @@ private:
     // Up to here (a UTC day boundary) EODHD's data has replaced the free sources' bars; 0 = not yet.
     Millis eodhd_backfilled_until(const Instrument& in, Millis now);
     QHash<InstrumentId, Millis> backfill_tried_;  // last attempt per instrument (guarded by m_)
+    // Background loads and rebuilds still running: the destructor waits for them (they use `this`).
+    std::atomic<int> active_{0};
+    template <class F>
+    void run_async(F f);
     BarSeriesPtr build(const SeriesKey& key, Millis from, const Instrument& in, QString* notice_out);
     // Resolutions EODHD returned nothing for on this symbol (source_bit mask, remembered 30 days).
     int unavailable_sources(const Instrument& in);

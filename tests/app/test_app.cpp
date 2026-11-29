@@ -28,6 +28,9 @@
 #include <QJsonObject>
 #include <QMouseEvent>
 #include <QTimer>
+#include <QHeaderView>
+#include <QTableWidget>
+#include <QTreeWidget>
 #include <QUrlQuery>
 
 #include "app/live.hpp"
@@ -2734,11 +2737,11 @@ TEST_CASE("an intraday chart with a recent gap asks the free sources to fill it"
     QVector<BarRec> bars;
     for (Millis t = start; t < start + 2 * 3600000LL; t += 60000) bars << bar(t, 10, 11, 9, 10.5);
     s.market->write_bars(in.id, SourceInterval::M1, bars);
-    history::HistoryService hist(*s.market, cal, master, hub);
     std::atomic<Millis> asked_from{0};
-    hist.set_gap_filler([&](const Instrument& i, Millis from, Millis to) {
-        CHECK(i.id == in.id);
-        CHECK(to >= from);
+    std::atomic<bool> asked_well{true};
+    history::HistoryService hist(*s.market, cal, master, hub);  // after what its hooks use: it waits for them first
+    hist.set_gap_filler([&](const Instrument& i, Millis from, Millis to) {  // a worker thread: no CHECK here
+        if (i.id != in.id || to < from) asked_well = false;
         asked_from = from;
     });
     const SeriesKey key{in.id, Interval::M5, SessionMode::Regular, AdjustMode::Raw, {}};
@@ -2747,6 +2750,7 @@ TEST_CASE("an intraday chart with a recent gap asks the free sources to fill it"
     // From the start of the last stored bar's 5-minute bucket (it may be only partly filled).
     CHECK(asked_from.load() <= start + 2 * 3600000LL - 60000);
     CHECK(asked_from.load() > start + 2 * 3600000LL - 6 * 60000);
+    CHECK(asked_well.load());
     // The free source's bars arrive: the chart is rebuilt with them, marked by source.
     QVector<BarRec> alt;
     for (Millis t = start + 2 * 3600000LL; t < start + 3 * 3600000LL; t += 60000) {
@@ -2902,13 +2906,13 @@ TEST_CASE("an intraday chart asks the free sources, not EODHD, for the time they
     market::InstrumentMaster master(*s.market, "");
     Instrument in = crypto_instrument(0, "ABC-USD");
     in.id = master.ensure(in);
-    history::HistoryService hist(*s.market, cal, master, hub);
     RecordingHistory eod;
-    hist.set_provider(&eod);
-    hist.set_intraday_available(true);
     const Millis now = QDateTime::currentMSecsSinceEpoch();
     const Millis free_from = now - 6 * 3600000LL;
     std::atomic<Millis> filler_from{0};
+    history::HistoryService hist(*s.market, cal, master, hub);  // after what its hooks use: it waits for them first
+    hist.set_provider(&eod);
+    hist.set_intraday_available(true);
     hist.set_gap_filler([&](const Instrument&, Millis from, Millis) {
         if (!filler_from) filler_from = from;
     });
@@ -3082,14 +3086,14 @@ TEST_CASE("once EODHD publishes a day, its bars replace the free sources' and th
     REQUIRE(span);
     CHECK(span->first == a);
     CHECK(span->second == a + 59 * 60000LL);
-    history::HistoryService hist(*s.market, cal, master, hub);
     PublishedHistory eod;
     eod.quiet_from = a + 20 * 60000LL;
     eod.only_to = published;  // nothing after the published day yet
-    hist.set_provider(&eod);
-    hist.set_intraday_available(true);
     std::mutex fm;
     QVector<Millis> filler_from;
+    history::HistoryService hist(*s.market, cal, master, hub);  // after what its hooks use: it waits for them first
+    hist.set_provider(&eod);
+    hist.set_intraday_available(true);
     hist.set_gap_filler([&](const Instrument&, Millis from, Millis) {
         std::lock_guard l(fm);
         filler_from << from;
@@ -3143,6 +3147,135 @@ TEST_CASE("once EODHD publishes a day, its bars replace the free sources' and th
     hist.close(key);
     CHECK(s.market->delete_alt_bars(in.id, SourceInterval::M1, published, now) > 0);
     CHECK_FALSE(s.market->alt_bar_span(in.id, SourceInterval::M1, 0, now));
+}
+
+TEST_CASE("panel columns can be dragged to a new place and keep it", "[ui][columns]") {
+    TempStores s;
+    hub::DataHub hub;
+    market::MarketCalendar cal(*s.market, SWA_TEST_TZDATA);
+    market::InstrumentMaster master(*s.market, "");
+    history::HistoryService hist(*s.market, cal, master, hub);
+    history::QuoteService quotes(hub, hist, cal);
+    fx::FxService fx(hub, hist, master, *s.market);
+    ui::AppContext ctx;
+    ctx.hub = &hub;
+    ctx.market = s.market.get();
+    ctx.user = s.user.get();
+    ctx.calendar = &cal;
+    ctx.master = &master;
+    ctx.history = &hist;
+    ctx.quotes = &quotes;
+    ctx.fx = &fx;
+    // Live symbols (a tree): "Feed" dragged to the front is remembered for the next panel.
+    {
+        ui::LiveSymbolsPanel p(ctx);
+        auto* h = p.findChild<QTreeWidget*>()->header();
+        CHECK(h->sectionsMovable());
+        h->moveSection(h->visualIndex(2), 0);
+        spin(600);  // saved once dragging settles
+    }
+    CHECK_FALSE(s.user->setting("live_symbols_columns").toString().isEmpty());
+    {
+        ui::LiveSymbolsPanel p(ctx);
+        auto* h = p.findChild<QTreeWidget*>()->header();
+        CHECK(h->logicalIndex(0) == 2);  // Feed first
+        CHECK(h->logicalIndex(1) == 0);  // then Symbol
+        CHECK(h->sectionsMovable());
+    }
+    // Trigger events without a store: movable, nothing saved.
+    {
+        ui::TriggerEventsPanel t;
+        CHECK(t.findChild<QTreeWidget*>()->header()->sectionsMovable());
+    }
+    // Watchlist: dragging a column reorders the chosen columns (Settings shows the same order).
+    {
+        ui::WatchlistPanel w(ctx);
+        auto* table = w.findChild<QTableWidget*>();
+        REQUIRE(table);
+        auto* h = table->horizontalHeader();
+        CHECK(h->sectionsMovable());
+        const QStringList before = s.user->setting("watchlist_columns", QStringList{"Symbol", "Last", "Chg", "Chg %", "Currency", "Status"}).toStringList();
+        REQUIRE(before.size() >= 3);
+        h->moveSection(0, 2);  // Symbol to third place
+        spin(50);
+        const QStringList after = s.user->setting("watchlist_columns").toStringList();
+        REQUIRE(after.size() == before.size());
+        CHECK(after[0] == before[1]);
+        CHECK(after[1] == before[2]);
+        CHECK(after[2] == before[0]);
+        // The table is rebuilt in that order, with no section left out of place.
+        for (int i = 0; i < table->columnCount(); ++i) {
+            CHECK(h->visualIndex(i) == i);
+            CHECK(table->horizontalHeaderItem(i)->text() == after[i]);
+        }
+    }
+}
+
+TEST_CASE("portfolio gains are green and losses red, in money and in percent", "[portfolio][ui]") {
+    TempStores s;
+    hub::DataHub hub;
+    market::MarketCalendar cal(*s.market, SWA_TEST_TZDATA);
+    market::InstrumentMaster master(*s.market, "");
+    history::HistoryService hist(*s.market, cal, master, hub);
+    fx::FxService fx(hub, hist, master, *s.market);
+    fx.set_base_currency("USD");
+    history::QuoteService quotes(hub, hist, cal);
+    portfolio::PortfolioService pf(*s.user, *s.market, master, fx, quotes, hub);
+    pf.load();
+    const Millis day = 86400000LL;
+    const Millis bought = QDateTime::currentMSecsSinceEpoch() - 10 * day;
+    auto position = [&](const QString& code, double close) {
+        Instrument in;
+        in.code = code;
+        in.exchange = "US";
+        in.currency = "USD";
+        in.id = master.ensure(in);
+        // Daily closes since the purchase: the last one prices the position.
+        QVector<BarRec> bars;
+        for (int i = 9; i >= 1; --i) bars << bar(cal.daily_bar_time("US", QDateTime::currentDateTimeUtc().date().addDays(-i)), close, close, close, close, 1000, day);
+        s.market->write_bars(in.id, SourceInterval::D1, bars);
+        store::TxnRow buy;
+        buy.type = "buy";
+        buy.symbol = in.symbol();
+        buy.instrument = in.id;
+        buy.currency = "USD";
+        buy.txn_currency = "USD";
+        buy.units = 10;
+        buy.price = 100;
+        buy.total = 1000;
+        buy.date = bought;
+        REQUIRE(pf.add(buy).isEmpty());
+    };
+    position("UPP", 110);
+    position("DWN", 90);
+    ui::AppContext ctx;
+    ctx.hub = &hub;
+    ctx.market = s.market.get();
+    ctx.user = s.user.get();
+    ctx.calendar = &cal;
+    ctx.master = &master;
+    ctx.history = &hist;
+    ctx.quotes = &quotes;
+    ctx.fx = &fx;
+    ctx.portfolio = &pf;
+    ui::PortfolioPanel panel(ctx);
+    QTableWidget* positions = nullptr;
+    for (auto* t : panel.findChildren<QTableWidget*>())
+        if (t->columnCount() == 12) positions = t;
+    REQUIRE(positions);
+    for (int i = 0; i < 100 && positions->rowCount() < 2; ++i) spin(10);
+    REQUIRE(positions->rowCount() == 2);
+    int checked = 0;
+    for (int r = 0; r < positions->rowCount(); ++r) {
+        const bool up = positions->item(r, 0)->text().contains("UPP");
+        const QColor want = up ? QColor("#26a69a") : QColor("#ef5350");
+        for (int c : {7, 8}) {  // Unrealised and Unrealised %
+            INFO(positions->horizontalHeaderItem(c)->text().toStdString() << " " << positions->item(r, c)->text().toStdString());
+            CHECK(positions->item(r, c)->foreground().color() == want);
+            ++checked;
+        }
+    }
+    CHECK(checked == 4);
 }
 
 int main(int argc, char** argv) {

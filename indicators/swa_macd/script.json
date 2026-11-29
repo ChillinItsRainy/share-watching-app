@@ -1,0 +1,8 @@
+{
+  "id": "swa.macd",
+  "version": 1,
+  "name": "MACD (4-colour histogram, multi-timeframe)",
+  "profile": "indicator",
+  "builtin": true,
+  "target": "swa_macd"
+}

@@ -15,6 +15,8 @@
 #include "store/stores.hpp"
 #include "ui/app_context.hpp"
 
+class QHeaderView;
+
 class QTableWidget;
 class QToolButton;
 class QComboBox;
@@ -34,6 +36,10 @@ enum class SymbolState { Unknown, Live, Delayed, Closed };
 SymbolState symbol_state(AppContext& ctx, const Instrument& in);
 QIcon symbol_state_icon(SymbolState s);  // vector-drawn, so the same on every system
 QString symbol_state_tip(SymbolState s);
+
+// Columns of a panel table can be dragged to a new place. Their order and widths are remembered in
+// the user settings under `key` (none without a store); right-clicking the header offers "Reset column order".
+void remember_columns(QHeaderView* header, store::UserStore* user, const QString& key);
 
 class WatchlistPanel : public QWidget {
     Q_OBJECT

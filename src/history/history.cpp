@@ -6,6 +6,7 @@
 #include <QDebug>
 #include <QMetaObject>
 #include <QPointer>
+#include <QThread>
 #include <QTimeZone>
 #include <QtConcurrent/QtConcurrentRun>
 
@@ -318,7 +319,19 @@ HistoryService::HistoryService(store::MarketStore& store, market::MarketCalendar
     refresh_.start();
 }
 
-HistoryService::~HistoryService() = default;
+template <class F>
+void HistoryService::run_async(F f) {
+    ++active_;
+    (void)QtConcurrent::run([this, f = std::move(f)]() mutable {
+        f();
+        --active_;
+    });
+}
+
+HistoryService::~HistoryService() {
+    // Loads and rebuilds on worker threads use this service (and the provider and hooks it was given).
+    for (int i = 0; active_.load() > 0 && i < 3000; ++i) QThread::msleep(5);
+}
 
 void HistoryService::set_provider(market::IHistoryProvider* p) { provider_ = p; }
 
@@ -427,7 +440,7 @@ void HistoryService::rebuild_instrument(InstrumentId id) {
             if (e.refs > 0 && e.key.instrument == id) keys.push_back(e.key);
     }
     for (const auto& key : keys)
-        (void)QtConcurrent::run([this, key] {
+        run_async([this, key] {
             auto in = master_.by_id(key.instrument);
             if (!in) return;
             Millis from;
@@ -551,7 +564,7 @@ void HistoryService::schedule_load(const SeriesKey& key, int priority) {
         }
         e.loading = true;
     }
-    (void)QtConcurrent::run([this, key, priority] { load(key, priority); });
+    run_async([this, key, priority] { load(key, priority); });
 }
 
 void HistoryService::ensure_live_sub(InstrumentId id) {

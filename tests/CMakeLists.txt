@@ -3,7 +3,7 @@
 # ------------------------------------------------------------------ framework tests
 # Test plugins are built from the built-in indicator sources with the same helper user scripts use.
 set(NTF_TEST_PLUGIN_DIR ${CMAKE_BINARY_DIR}/test-plugins)
-foreach(ind ma vwap atr rsi session_open volume_profile)
+foreach(ind ma vwap atr rsi session_open volume_profile lsf macd)
   ntf_add_study_plugin(test_swa_${ind} SOURCES ${PROJECT_SOURCE_DIR}/indicators/swa_${ind}/plugin.cpp INDICATOR_PROFILE)
   set_target_properties(test_swa_${ind} PROPERTIES LIBRARY_OUTPUT_DIRECTORY ${NTF_TEST_PLUGIN_DIR})
   list(APPEND NTF_TEST_PLUGINS test_swa_${ind})

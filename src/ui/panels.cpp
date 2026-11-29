@@ -28,6 +28,7 @@
 #include <QTableWidget>
 #include <QTextStream>
 #include <QToolButton>
+#include <QTimer>
 #include <QTreeWidget>
 #include <QVBoxLayout>
 
@@ -162,6 +163,33 @@ void apply_plan_to_live_button(QToolButton* live, const hub::PlanFeatures& f) {
 }
 
 // ================================================================ watchlist
+void remember_columns(QHeaderView* h, store::UserStore* user, const QString& key) {
+    h->setSectionsMovable(true);
+    h->setFirstSectionMovable(true);
+    if (user) {
+        const QByteArray state = QByteArray::fromBase64(user->setting(key).toString().toLatin1());
+        if (!state.isEmpty() && h->restoreState(state)) h->setSectionsMovable(true);
+    }
+    // Widths change often while dragging: save once things settle.
+    auto* timer = new QTimer(h);
+    timer->setSingleShot(true);
+    timer->setInterval(400);
+    QObject::connect(timer, &QTimer::timeout, h, [h, user, key] {
+        if (user) user->set_setting(key, QString::fromLatin1(h->saveState().toBase64()));
+    });
+    QObject::connect(h, &QHeaderView::sectionMoved, timer, [timer] { timer->start(); });
+    QObject::connect(h, &QHeaderView::sectionResized, timer, [timer] { timer->start(); });
+    h->setContextMenuPolicy(Qt::CustomContextMenu);
+    QObject::connect(h, &QHeaderView::customContextMenuRequested, h, [h, timer](const QPoint& p) {
+        QMenu m(h);
+        m.addAction("Reset column order", [h, timer] {
+            for (int logical = 0; logical < h->count(); ++logical) h->moveSection(h->visualIndex(logical), logical);
+            timer->start();
+        });
+        m.exec(h->mapToGlobal(p));
+    });
+}
+
 WatchlistPanel::WatchlistPanel(AppContext& ctx, QWidget* parent) : QWidget(parent), ctx_(ctx) {
     // Status icons follow markets opening and closing.
     auto* clock = new QTimer(this);
@@ -196,6 +224,25 @@ WatchlistPanel::WatchlistPanel(AppContext& ctx, QWidget* parent) : QWidget(paren
     table_->setDragDropMode(QAbstractItemView::InternalMove);
     table_->setContextMenuPolicy(Qt::CustomContextMenu);
     table_->horizontalHeader()->setStretchLastSection(true);
+    table_->horizontalHeader()->setSectionsMovable(true);
+    table_->horizontalHeader()->setFirstSectionMovable(true);
+    // Dragging a column header reorders the chosen columns (Settings shows the same order).
+    connect(table_->horizontalHeader(), &QHeaderView::sectionMoved, this, [this] {
+        auto* h = table_->horizontalHeader();
+        QStringList order;
+        for (int vis = 0; vis < h->count(); ++vis)
+            if (auto* item = table_->horizontalHeaderItem(h->logicalIndex(vis))) order << item->text();
+        if (order.size() != cols_.size() || order == cols_) return;
+        cols_ = order;
+        ctx_.user->set_setting("watchlist_columns", cols_);
+        QTimer::singleShot(0, this, [this] { rebuild_table(); });
+    });
+    table_->horizontalHeader()->setContextMenuPolicy(Qt::CustomContextMenu);
+    connect(table_->horizontalHeader(), &QHeaderView::customContextMenuRequested, this, [this](const QPoint& p) {
+        QMenu m(this);
+        m.addAction("Choose and order columns…", [this] { settings_dialog(); });
+        m.exec(table_->horizontalHeader()->mapToGlobal(p));
+    });
     v->addWidget(table_, 1);
     live_on_ = live_->isChecked();
     base_mode_ = mode_->currentIndex() == 1;
@@ -301,6 +348,13 @@ void WatchlistPanel::subscribe_row(Row& row) {
 }
 
 void WatchlistPanel::rebuild_table() {
+    // The header shows cols_ in order: put any dragged sections back in place first.
+    auto* h = table_->horizontalHeader();
+    {
+        const QSignalBlocker quiet(h);  // not a user's move: the order is already in cols_
+        for (int logical = 0; logical < h->count(); ++logical)
+            if (h->visualIndex(logical) != logical) h->moveSection(h->visualIndex(logical), logical);
+    }
     table_->clear();
     table_->setColumnCount(cols_.size());
     table_->setHorizontalHeaderLabels(cols_);
@@ -623,6 +677,8 @@ PortfolioPanel::PortfolioPanel(AppContext& ctx, QWidget* parent) : QWidget(paren
     txns_->setSelectionBehavior(QAbstractItemView::SelectRows);
     txns_->verticalHeader()->hide();
     txns_->verticalHeader()->setDefaultSectionSize(22);
+    remember_columns(positions_->horizontalHeader(), ctx_.user, "portfolio_position_columns");
+    remember_columns(txns_->horizontalHeader(), ctx_.user, "portfolio_transaction_columns");
     tv->addWidget(txns_, 1);
     tabs_->addTab(tx, "Transactions");
     cv->addWidget(tabs_, 1);
@@ -689,10 +745,14 @@ void PortfolioPanel::refresh() {
         positions_->setItem(r, 4, cell(format_price(p.last, -1), true));
         positions_->setItem(r, 5, cell(money(p.market_value_major) + " " + fx::major_of(p.currency), true));
         positions_->setItem(r, 6, cell(money(p.market_value_base), true));
-        auto* un = cell(money(p.unrealised_base), true);
-        un->setForeground(std::isfinite(p.unrealised_base) && p.unrealised_base < 0 ? QColor("#ef5350") : QColor("#26a69a"));
-        positions_->setItem(r, 7, un);
-        positions_->setItem(r, 8, cell(std::isfinite(p.unrealised_pct) ? QString::number(p.unrealised_pct, 'f', 2) : QStringLiteral("—"), true));
+        // Gains green, losses red; no value (e.g. no price yet) in the normal text colour.
+        auto gain = [](QTableWidgetItem* it, double v) {
+            if (std::isfinite(v) && v != 0) it->setForeground(v < 0 ? QColor("#ef5350") : QColor("#26a69a"));
+            return it;
+        };
+        positions_->setItem(r, 7, gain(cell(money(p.unrealised_base), true), p.unrealised_base));
+        positions_->setItem(r, 8, gain(cell(std::isfinite(p.unrealised_pct) ? QString::number(p.unrealised_pct, 'f', 2) : QStringLiteral("—"), true),
+                                       p.unrealised_pct));
         positions_->setItem(r, 9, cell(money(p.realised_base), true));
         positions_->setItem(r, 10, cell(money(p.day_change_base), true));
         positions_->setItem(r, 11, cell(std::isfinite(p.weight) ? QString::number(p.weight, 'f', 1) : QStringLiteral("—"), true));
@@ -887,6 +947,7 @@ LiveSymbolsPanel::LiveSymbolsPanel(AppContext& ctx, QWidget* parent) : QWidget(p
     tree_->setColumnCount(4);
     tree_->setHeaderLabels({"Symbol", "Live", "Feed", "Used by"});
     tree_->setRootIsDecorated(false);
+    remember_columns(tree_->header(), ctx_.user, "live_symbols_columns");
     tree_->setToolTip("Every symbol something wants live. Switch one to Delayed to free its stream slot: it is then "
                       "updated everywhere from EODHD's Live (Delayed) quotes, polled once a minute.");
     v->addWidget(tree_);
@@ -1001,6 +1062,7 @@ TriggerEventsPanel::TriggerEventsPanel(AppContext* ctx, QWidget* parent) : QWidg
     tree_->setColumnCount(5);
     tree_->setHeaderLabels({"Time", "Symbol", "Window", "Layer", "Message"});
     tree_->setRootIsDecorated(false);
+    remember_columns(tree_->header(), ctx ? ctx->user : nullptr, "trigger_event_columns");
     v->addWidget(tree_);
     connect(tree_, &QTreeWidget::itemClicked, this, [this](QTreeWidgetItem* it) {
         Q_EMIT activate(it->data(0, Qt::UserRole).toString(), it->data(1, Qt::UserRole).toLongLong());
