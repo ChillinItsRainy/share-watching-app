@@ -80,6 +80,9 @@ public:
     void add_coverage(InstrumentId id, SourceInterval iv, Millis from, Millis to, int status);
     QVector<Coverage> coverage(InstrumentId id, SourceInterval iv);  // merged, ascending
     void clear_coverage(InstrumentId id, SourceInterval iv, Millis from, Millis to);
+    // EODHD's empty intraday rows: slots in which the market was open but nothing traded (design §6.4).
+    void write_no_trade(InstrumentId id, SourceInterval iv, const QVector<Millis>& times);
+    QVector<Millis> read_no_trade(InstrumentId id, SourceInterval iv, Millis from, Millis to);  // ascending
 
     // Corporate actions -----------------------------------------------------
     void write_splits(InstrumentId id, const QVector<Split>& s);

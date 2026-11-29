@@ -5,7 +5,20 @@
 
 namespace trading::data {
 
+Bar Bar::missing_slot(Timestamp open_t, Timestamp close_t) {
+    Bar b;
+    b.time_open = open_t;
+    b.time_close = close_t;
+    b.open = b.high = b.low = b.close = std::nan("");
+    b.missing = true;
+    return b;
+}
+
 Result<void> Bar::validate() const {
+    if (missing) {
+        if (time_close <= time_open) return Error(ErrorCode::InvalidArgument, "bar time_close must be after time_open", "data");
+        return {};
+    }
     if (!std::isfinite(open) || !std::isfinite(high) || !std::isfinite(low) || !std::isfinite(close))
         return Error(ErrorCode::InvalidArgument, "bar has non-finite OHLC", "data");
     if (low > high || open < low || open > high || close < low || close > high)

@@ -5,10 +5,13 @@
 #include <QDateTime>
 #include <QDebug>
 #include <QFile>
+#include <QJsonArray>
 #include <QJsonDocument>
 #include <QMetaObject>
 #include <QPointer>
 #include <QtConcurrent/QtConcurrentRun>
+
+#include <algorithm>
 
 #include "store/stores.hpp"
 
@@ -85,24 +88,34 @@ ExchangeSessions builtin_sessions(const QString& exch) {
         s.all_day = true;
         s.regular = spec("UTC", {{0, 1440}}, 0x7F);
         s.extended = s.regular;
+        s.hours_known = e == "CC" || e == "FOREX";  // crypto trades around the clock; FOREX: open_calendar()
     } else {
         // Unknown exchange: assume a UTC business day until exchange details arrive.
         s.timezone = "UTC";
         s.regular = spec("UTC", {{0, 1440}}, 0x1F);
         s.extended = s.regular;
+        s.hours_known = false;
     }
     return s;
 }
 
 MarketCalendar::MarketCalendar(store::MarketStore& store, QString tzdata_dir) : store_(store), tzdb_(tzdata_dir.toStdString()) {}
 
-ExchangeSessions MarketCalendar::from_details(const QString& exchange, const QJsonObject& d) {
+bool MarketCalendar::builtin_only(const QString& exchange) {
+    const QString e = exchange.toUpper();
+    return e == "FOREX" || e == "CC" || e == "MONEY" || e == "INDX" || e == "COMM";
+}
+
+ExchangeSessions MarketCalendar::from_details(const QString& exchange, const QJsonObject& in) {
     ExchangeSessions s = builtin_sessions(exchange);
-    const QString tz = d["Timezone"].toString();
-    const auto th = d["TradingHours"].toObject();
+    // The normalised form keeps the hours at the top level; a raw v1 answer has them in TradingHours.
+    const QJsonObject th = in.contains("TradingHours") ? in["TradingHours"].toObject() : in;
+    const QString tz = in["Timezone"].toString();
     const int open = parse_hms(th["Open"].toString());
     const int close = parse_hms(th["Close"].toString());
     if (tz.isEmpty() || open < 0 || close <= open) return s;
+    const QString e = exchange.toUpper();
+    s.hours_known = !(e == "INDX" || e == "MONEY" || e == "COMM");
     s.timezone = tz;
     std::uint8_t days = 0;
     static const char* names[] = {"Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"};
@@ -110,11 +123,40 @@ ExchangeSessions MarketCalendar::from_details(const QString& exchange, const QJs
         for (int k = 0; k < 7; ++k)
             if (w.trimmed().startsWith(names[k], Qt::CaseInsensitive)) days |= std::uint8_t(1u << k);
     if (!days) days = 0x1F;
-    s.regular = spec(tz, {{open, close}}, days);
+    // Regular session, split by a lunch break when there is one.
+    const int lunch_a = parse_hms(th["LunchBreakStart"].toString()), lunch_b = parse_hms(th["LunchBreakEnd"].toString());
+    if (lunch_a > open && lunch_b > lunch_a && lunch_b < close) s.regular = spec(tz, {{open, lunch_a}, {lunch_b, close}}, days);
+    else s.regular = spec(tz, {{open, close}}, days);
+    // Extended session: pre-market to the end of after-hours (v2 details).
     const int pre = parse_hms(th["PreMarketOpen"].toString());
-    const int post = parse_hms(th["PostMarketClose"].toString());
-    if (pre >= 0 && post > pre) s.extended = spec(tz, {{pre, post}}, days);
-    else if (exchange.toUpper() != "US") s.extended = s.regular;
+    const int post = std::max(parse_hms(th["AfterHoursClose"].toString()), parse_hms(th["PostMarketClose"].toString()));
+    if (pre >= 0 && pre <= open && post >= close && post > pre) s.extended = spec(tz, {{pre, post}}, days);
+    else if (e != "US") s.extended = s.regular;
+    // Holidays and early closes. On an early-close day the extended session ends after the usual
+    // after-hours length (US: 13:00 close, after-hours to 17:00).
+    std::vector<std::int64_t> closed;
+    for (const auto& v : in["Holidays"].toArray()) {
+        const QDate d = QDate::fromString(v.toString(), Qt::ISODate);
+        if (d.isValid()) closed.push_back(trading::time::days_from_civil(d.year(), unsigned(d.month()), unsigned(d.day())));
+    }
+    std::vector<std::pair<std::int64_t, int>> early, early_ext;
+    const auto ec = in["EarlyCloses"].toObject();
+    for (auto it = ec.begin(); it != ec.end(); ++it) {
+        const QDate d = QDate::fromString(it.key(), Qt::ISODate);
+        const int m = parse_hms(it.value().toString());
+        if (!d.isValid() || m <= 0) continue;
+        const std::int64_t day = trading::time::days_from_civil(d.year(), unsigned(d.month()), unsigned(d.day()));
+        early.push_back({day, m});
+        early_ext.push_back({day, std::min(1440, m + std::max(0, post - close))});
+    }
+    std::sort(closed.begin(), closed.end());
+    closed.erase(std::unique(closed.begin(), closed.end()), closed.end());
+    std::sort(early.begin(), early.end());
+    std::sort(early_ext.begin(), early_ext.end());
+    s.regular.closed_days = closed;
+    s.regular.early_closes = early;
+    s.extended.closed_days = closed;
+    s.extended.early_closes = s.extended.segments == s.regular.segments ? early : early_ext;
     return s;
 }
 
@@ -125,9 +167,20 @@ ExchangeSessions MarketCalendar::sessions(const QString& exchange) const {
         if (it != cache_.end()) return *it;
     }
     ExchangeSessions s = builtin_sessions(exchange);
-    if (auto row = store_.exchange(exchange); row && !row->details.isEmpty()) s = from_details(exchange, row->details);
-    std::lock_guard lock(m_);
-    cache_[exchange.toUpper()] = s;
+    const auto row = store_.exchange(exchange);
+    if (row && !row->details.isEmpty()) s = from_details(exchange, row->details);
+    // Ask for details that are missing or over 30 days old (holidays move on), once per session.
+    const bool stale = !row || row->details.isEmpty() || QDateTime::currentMSecsSinceEpoch() - row->details_fetched_at > 30LL * 86400000;
+    bool ask = false;
+    {
+        std::lock_guard lock(m_);
+        cache_[exchange.toUpper()] = s;
+        if (stale && !builtin_only(exchange) && !exchange.isEmpty() && !asked_.contains(exchange.toUpper())) {
+            asked_.insert(exchange.toUpper());
+            ask = true;
+        }
+    }
+    if (ask && details_wanted_) details_wanted_(exchange.toUpper());
     return s;
 }
 
@@ -144,6 +197,21 @@ std::shared_ptr<const trading::time::TimeZone> MarketCalendar::zone(const QStrin
 trading::time::SessionCalendar MarketCalendar::calendar(const QString& exchange, SessionMode mode) const {
     const auto s = sessions(exchange);
     return trading::time::SessionCalendar(zone(s.timezone), mode == SessionMode::Extended ? s.extended : s.regular);
+}
+
+trading::time::SessionCalendar MarketCalendar::open_calendar(const QString& exchange, SessionMode mode) const {
+    if (exchange.toUpper() == "FOREX") {
+        // Sunday 22:00 to Friday 22:00 UTC is Monday to Friday, all day, at UTC+2 ("Etc/GMT-2").
+        return trading::time::SessionCalendar(zone("Etc/GMT-2"), spec("Etc/GMT-2", {{0, 1440}}, 0x1F));
+    }
+    if (!sessions(exchange).hours_known) return {};
+    return calendar(exchange, mode);
+}
+
+std::optional<bool> MarketCalendar::is_open(const QString& exchange, Millis t, SessionMode mode) const {
+    const auto cal = open_calendar(exchange, mode);
+    if (!cal.valid()) return std::nullopt;
+    return cal.instance_at(t).has_value();
 }
 
 Millis MarketCalendar::daily_bar_time(const QString& exchange, const QDate& date) const {

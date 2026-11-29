@@ -66,6 +66,16 @@ public:
         invalidate();
     }
     QString empty_hint() const { return empty_hint_; }
+    // Runs of slots without data (design §6.4): the series holds a placeholder for every slot of
+    // trading time with no bar, so a hole keeps its width on the time axis. Each run is drawn as a
+    // hatched band saying why: no data from EODHD, or not yet published by EODHD.
+    struct DataGap {
+        int first{0}, last{0};  // display indices
+        Millis from{0}, to{0};
+        Millis trading{0};      // trading time without data
+        bool pending{false};    // not yet published (else missing)
+    };
+    QVector<DataGap> data_gaps() const;
     QVector<LayerState>& layers() { return layers_; }
     void layers_changed();
     QVector<Drawing>& drawings() { return drawings_; }
@@ -167,6 +177,8 @@ private:
     double value_at(const Pane& p, double y) const;
     void compute_ranges();
     void rebuild_display();
+    void render_gaps(QPainter& p);
+    void render_extended_hours(QPainter& p, const Pane& pane);
     // rendering
     void render(QPainter& p);
     void render_grid(QPainter& p, const Pane& pane);

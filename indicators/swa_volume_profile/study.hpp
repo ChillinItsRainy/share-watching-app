@@ -98,6 +98,7 @@ public:
     trading::Result<void> on_bar(trading::BarContext& ctx) override {
         using namespace trading;
         const auto& bar = ctx.market().bar();
+        if (bar.missing) return {};  // no data for this slot: nothing to add to the profile
         std::int64_t key = INT64_MIN, start = 0, end = 0;
         if (mode_ == 2) {
             if (bar.time_open >= fixed_from_ && bar.time_open < fixed_to_) {

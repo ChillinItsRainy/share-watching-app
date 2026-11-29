@@ -46,7 +46,7 @@ public:
     // The Watchlist, Portfolio and Trigger events windows: dock windows of their own that move,
     // tab, float and close independently. show_panels opens (or closes) all three.
     void show_panels(bool on);
-    QVector<ads::CDockWidget*> panel_docks() const { return {watchlist_dock_, portfolio_dock_, triggers_dock_}; }
+    QVector<ads::CDockWidget*> panel_docks() const { return {watchlist_dock_, portfolio_dock_, triggers_dock_, live_dock_}; }
     void save_workspace_as();           // every window and its layers, under a name
     void load_workspace_interactive();  // the reverse
 
@@ -70,6 +70,7 @@ private:
     ads::CDockWidget* watchlist_dock_{nullptr};
     ads::CDockWidget* portfolio_dock_{nullptr};
     ads::CDockWidget* triggers_dock_{nullptr};
+    ads::CDockWidget* live_dock_{nullptr};
     ads::CDockWidget* editor_dock_{nullptr};
     QHash<QString, ads::CDockWidget*> chart_docks_;
     QHash<QString, ChartWindow*> charts_;

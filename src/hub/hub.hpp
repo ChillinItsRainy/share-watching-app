@@ -5,6 +5,8 @@
 #include <QObject>
 #include <QPointer>
 #include <QString>
+#include <QStringList>
+#include <QVector>
 
 #include <any>
 #include <atomic>
@@ -134,6 +136,26 @@ struct BudgetTopic {
     QString key() const { return {}; }
 };
 
+// A symbol something wants live, as the Live symbols panel lists it (design §5.3).
+struct LiveSymbol {
+    QString name;               // CODE.EXCH, or "fx:PAIR" for a currency pair used for conversion
+    InstrumentId instrument{0};  // 0 for a currency pair
+    QStringList users;           // who wants it live: "Chart: AAPL.US - 5m", "Watchlist", "Portfolio", ...
+    bool muted{false};           // switched off in the Live symbols panel
+};
+struct LiveSymbolsTopic {
+    using Payload = QVector<LiveSymbol>;
+    static constexpr const char* kind = "livesymbols";
+    QString key() const { return {}; }
+};
+// Symbols switched off in the Live symbols panel (LiveSymbol::name values). Nothing receives live
+// updates for them: they get no stream slot and are not polled.
+struct LiveMutedTopic {
+    using Payload = QStringList;
+    static constexpr const char* kind = "livemuted";
+    QString key() const { return {}; }
+};
+
 class Throttle {
 public:
     static Throttle none() { return Throttle{0}; }
@@ -228,6 +250,9 @@ public:
 
     void set_demand_listener(DemandListener l);
     int demand_priority(const QString& kind, const QString& key) const;
+    // Who holds live demand on a topic: each demanding subscriber's "swaLiveUser" property (set on
+    // the subscriber's context object, e.g. "Watchlist"), else its class name.
+    QStringList demand_users(const QString& kind, const QString& key) const;
 
 private:
     friend class Subscription;

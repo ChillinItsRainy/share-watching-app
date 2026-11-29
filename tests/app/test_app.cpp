@@ -1285,7 +1285,10 @@ TEST_CASE("a symbol without 1-minute data is charted from 5-minute data", "[hist
     CHECK_FALSE(hist.snapshot(m5)->bars.isEmpty());
     CHECK(hist.snapshot(m5)->source == "5m");
     CHECK(s.market->negative_has("no1m:" + in.symbol()));
-    CHECK(hist.snapshot(m5)->notice.isEmpty());  // 5-minute bars are what a 5-minute chart shows
+    // 5-minute bars are what a 5-minute chart shows. (This fake source also sends bars at night and at
+    // weekends, which are hidden as outside trading hours and counted in the notice.)
+    CHECK_FALSE(hist.snapshot(m5)->notice.contains("showing"));
+    CHECK(hist.snapshot(m5)->outside_hours > 0);
     // Remembered: a 15-minute chart goes straight to 5-minute data, and a 1-minute chart shows
     // the 5-minute bars as they are and says so.
     src.asked.clear();
@@ -1719,6 +1722,347 @@ TEST_CASE("a chart window locks out intraday when the plan lacks it", "[ui][plan
     hub.publish(hub::PlanTopic{}, f);
     spin(50);
     CHECK(model->item(combo->findData(int(Interval::M5)))->isEnabled());
+}
+
+TEST_CASE("switching a symbol off in Live symbols stops its live feed everywhere", "[live]") {
+    TempStores s;
+    hub::DataHub hub;
+    market::InstrumentMaster master(*s.market, "");
+    history::LiveBarBuilder builder(hub, *s.market);
+    struct FakeLive final : market::ILiveProvider {
+        QVector<QPair<Instrument, int>> last;
+        void set_demands(const QVector<QPair<Instrument, int>>& i, const QVector<QPair<QString, int>>&) override { last = i; }
+    } provider;
+    app::LiveCoordinator coordinator(hub, master, builder, &provider);
+    Instrument btc;
+    btc.code = "BTC-USD";
+    btc.exchange = "CC";
+    btc.currency = "USD";
+    btc.id = master.ensure(btc);
+    QObject chart, watchlist;
+    chart.setProperty("swaLiveUser", "Chart: BTC-USD.CC - 5m");
+    watchlist.setProperty("swaLiveUser", "Watchlist");
+    auto d1 = hub.subscribe(hub::TradeTopic{btc.id}, &chart, [](const hub::TradeEvent&) {}, hub::Throttle::none(), hub::ChartDemand);
+    auto d2 = hub.subscribe(hub::TradeTopic{btc.id}, &watchlist, [](const hub::TradeEvent&) {}, hub::Throttle::none(), hub::WatchlistDemand);
+    QVector<hub::LiveSymbol> rows;
+    auto rows_sub = hub.subscribe(hub::LiveSymbolsTopic{}, &chart, [&](const QVector<hub::LiveSymbol>& r) { rows = r; });
+    hub::FeedStatus feed;
+    auto feed_sub = hub.subscribe(hub::FeedStatusTopic{btc.id}, &chart, [&](const hub::FeedStatus& f) { feed = f; });
+    spin(400);
+    REQUIRE(provider.last.size() == 1);
+    CHECK(provider.last[0].first.id == btc.id);
+    CHECK(provider.last[0].second == hub::ChartDemand);
+    REQUIRE(rows.size() == 1);
+    CHECK(rows[0].name == "BTC-USD.CC");
+    CHECK(rows[0].users == QStringList{"Chart: BTC-USD.CC - 5m", "Watchlist"});
+    CHECK_FALSE(rows[0].muted);
+    // Switched off: no stream slot or polling, and everything that shows its feed says so.
+    hub.publish(hub::LiveMutedTopic{}, QStringList{"BTC-USD.CC"});
+    spin(400);
+    CHECK(provider.last.isEmpty());
+    CHECK(feed.state == "off");
+    REQUIRE(rows.size() == 1);
+    CHECK(rows[0].muted);
+    CHECK(rows[0].users.size() == 2);
+    // Nothing wants it any more: still listed, so it can be switched back on.
+    d1.reset();
+    d2.reset();
+    spin(400);
+    REQUIRE(rows.size() == 1);
+    CHECK(rows[0].muted);
+    CHECK(rows[0].users.isEmpty());
+    CHECK(rows[0].instrument == btc.id);
+    hub.publish(hub::LiveMutedTopic{}, QStringList{});
+    spin(400);
+    CHECK(rows.isEmpty());
+}
+
+TEST_CASE("a chart window's Live toggle releases its live feed and is saved", "[ui][live]") {
+    TempStores s;
+    hub::DataHub hub;
+    market::MarketCalendar cal(*s.market, SWA_TEST_TZDATA);
+    market::InstrumentMaster master(*s.market, "");
+    history::HistoryService hist(*s.market, cal, master, hub);
+    fx::FxService fx(hub, hist, master, *s.market);
+    indicators::IndicatorHost host(hist, master, cal, SWA_TEST_TZDATA);
+    ui::AppContext ctx;
+    ctx.hub = &hub;
+    ctx.market = s.market.get();
+    ctx.user = s.user.get();
+    ctx.calendar = &cal;
+    ctx.master = &master;
+    ctx.history = &hist;
+    ctx.fx = &fx;
+    ctx.indicators = &host;
+    Instrument in;
+    in.code = "SYNTH";
+    in.exchange = "US";
+    in.currency = "USD";
+    in.id = master.ensure(in);
+    const QString key = QString::number(in.id);
+    ui::ChartWindow w(ctx, "chart-live");
+    w.set_instrument(in);
+    w.set_interval(Interval::M5);
+    CHECK(hub.demand_priority("trade", key) == hub::ChartDemand);
+    CHECK(hub.demand_users("trade", key) == QStringList{"Chart: SYNTH.US - 5m"});
+    w.set_live(false);
+    CHECK(hub.demand_priority("trade", key) == hub::NoDemand);  // the slot is free for something else
+    CHECK(w.state()["live"].toBool() == false);
+    {
+        ui::ChartWindow w2(ctx, "chart-live-2");
+        w2.restore(w.state());
+        CHECK_FALSE(w2.live());
+        CHECK(hub.demand_priority("trade", key) == hub::NoDemand);
+    }
+    w.set_live(true);
+    CHECK(hub.demand_priority("trade", key) == hub::ChartDemand);
+    // Switched off in the Live symbols panel: the window keeps its own toggle on but asks for nothing.
+    hub.publish(hub::LiveMutedTopic{}, QStringList{"SYNTH.US"});
+    spin(50);
+    CHECK(w.live());
+    CHECK_FALSE(w.live_effective());
+    CHECK(hub.demand_priority("trade", key) == hub::NoDemand);
+    hub.publish(hub::LiveMutedTopic{}, QStringList{});
+    spin(50);
+    CHECK(w.live_effective());
+    CHECK(hub.demand_priority("trade", key) == hub::ChartDemand);
+}
+
+namespace {
+Millis utc_ms(int y, int mo, int d, int h, int mi = 0) {
+    return QDateTime(QDate(y, mo, d), QTime(h, mi), QTimeZone::UTC).toMSecsSinceEpoch();
+}
+const BarRec* bar_at(const BarSeriesPtr& s, Millis t) {
+    for (const auto& b : s->bars)
+        if (b.t == t) return &b;
+    return nullptr;
+}
+}  // namespace
+
+TEST_CASE("exchange calendars from EODHD: lunch breaks, extended hours, holidays and early closes", "[market][calendar]") {
+    // v2 (this year's holidays and early closes, extended hours) merged with v1 (holiday history).
+    const QJsonObject v2 = QJsonDocument::fromJson(R"({"Name":"Synthetic","Code":"US","Timezone":"America/New_York",
+        "TradingHours":{"Open":"09:30:00","Close":"16:00:00","WorkingDays":"Mon, Tue, Wed, Thu, Fri",
+                        "PreMarketOpen":"04:00:00","PreMarketClose":"09:30:00","AfterHoursOpen":"16:00:00","AfterHoursClose":"20:00:00"},
+        "ExchangeHolidays":{"2026-11-26":{"Holiday":"Thanksgiving","Type":"Official"},
+                            "2026-11-27":{"Holiday":"Day after Thanksgiving","Type":"EarlyClose","EarlyClose":"13:00:00"}}})")
+                               .object();
+    const QJsonObject v1 = QJsonDocument::fromJson(R"({"Timezone":"America/New_York",
+        "TradingHours":{"Open":"09:30:00","Close":"16:00:00","WorkingDays":"Mon,Tue,Wed,Thu,Fri"},
+        "ExchangeHolidays":{"0":{"Holiday":"Old holiday","Date":"2016-01-01","Type":"official"},
+                            "1":{"Holiday":"Thanksgiving","Date":"2026-11-26","Type":"official"}},
+        "ExchangeEarlyCloseDays":{"0":{"Holiday":"Christmas Eve","Date":"2026-12-24","Type":"official","EarlyClose":"13:00"}}})")
+                               .object();
+    const QJsonObject merged = eodhd::EodhdClient::merge_exchange_calendar(v2, v1);
+    CHECK(merged["source"].toString() == "v2");
+    CHECK(merged["PreMarketOpen"].toString() == "04:00:00");
+    CHECK(merged["Holidays"].toArray().size() == 2);  // 2016-01-01 and 2026-11-26, once each
+    CHECK(merged["EarlyCloses"].toObject().size() == 2);
+    TempStores s;
+    store::ExchangeRow row;
+    row.code = "US";
+    row.details = merged;
+    row.details_fetched_at = QDateTime::currentMSecsSinceEpoch();
+    s.market->upsert_exchange(row);
+    market::MarketCalendar cal(*s.market, SWA_TEST_TZDATA);
+    QStringList asked;
+    cal.set_details_wanted([&](const QString& e) { asked << e; });
+    CHECK(cal.is_open("US", utc_ms(2026, 11, 26, 15)) == false);  // Thanksgiving, 10:00 New York
+    CHECK(cal.is_open("US", utc_ms(2026, 11, 27, 17, 30)) == true);  // 12:30, before the early close
+    CHECK(cal.is_open("US", utc_ms(2026, 11, 27, 18, 30)) == false);  // 13:30, after it
+    CHECK(cal.is_open("US", utc_ms(2026, 11, 27, 21, 30), SessionMode::Extended) == true);   // after-hours runs to 17:00
+    CHECK(cal.is_open("US", utc_ms(2026, 11, 27, 22, 30), SessionMode::Extended) == false);
+    CHECK(cal.is_open("US", utc_ms(2026, 11, 30, 10), SessionMode::Extended) == true);  // 05:00 pre-market
+    CHECK(cal.is_open("US", utc_ms(2026, 11, 30, 10)) == false);
+    CHECK(cal.is_open("US", utc_ms(2026, 12, 24, 19)) == false);  // v1's early close: 14:00 on Christmas Eve
+    CHECK(asked.isEmpty());  // fresh details: nothing to fetch
+    // A lunch break splits the regular session.
+    QJsonObject hk;
+    hk["Timezone"] = "Asia/Hong_Kong";
+    hk["Open"] = "09:30:00";
+    hk["Close"] = "16:00:00";
+    hk["WorkingDays"] = "Mon, Tue, Wed, Thu, Fri";
+    hk["LunchBreakStart"] = "12:00:00";
+    hk["LunchBreakEnd"] = "13:00:00";
+    const auto sessions = market::MarketCalendar::from_details("HK", hk);
+    REQUIRE(sessions.regular.segments.size() == 2);
+    CHECK(sessions.regular.segments[0].end_minute == 12 * 60);
+    CHECK(sessions.regular.segments[1].start_minute == 13 * 60);
+    // An exchange with no details is asked for, once.
+    cal.sessions("LSE");
+    cal.sessions("LSE");
+    CHECK(asked == QStringList{"LSE"});
+}
+
+TEST_CASE("a series keeps a slot for every period of trading time: missing, not yet published, or quiet", "[history][gaps]") {
+    TempStores s;
+    hub::DataHub hub;
+    market::MarketCalendar cal(*s.market, SWA_TEST_TZDATA);
+    market::InstrumentMaster master(*s.market, "");
+    Instrument in;
+    in.code = "SYNTH";
+    in.exchange = "US";
+    in.currency = "USD";
+    in.id = master.ensure(in);
+    s.market->negative_put("no1m:SYNTH.US", QDateTime::currentMSecsSinceEpoch() + 86400000LL);  // a 5-minute source
+    // Monday 16 Nov 2026, regular hours 09:30-16:00 New York = 14:30-21:00 UTC.
+    QVector<BarRec> bars;
+    QVector<Millis> quiet;
+    for (Millis t = utc_ms(2026, 11, 16, 14, 30); t < utc_ms(2026, 11, 16, 21); t += 300000) {
+        if (t >= utc_ms(2026, 11, 16, 16) && t < utc_ms(2026, 11, 16, 16, 30)) continue;  // 11:00-11:30: no data
+        if (t == utc_ms(2026, 11, 16, 17)) {
+            quiet << t;  // 12:00: EODHD's empty row, nothing traded
+            continue;
+        }
+        bars << bar(t, 10, 11, 9, 10.5, 100, 300000);
+    }
+    bars << bar(utc_ms(2026, 11, 16, 21), 10.5, 10.6, 10.4, 10.55, 5000, 300000);  // 16:00 closing auction
+    bars << bar(utc_ms(2026, 11, 16, 11), 10, 10, 10, 10, 10, 300000);             // 06:00 pre-market
+    bars << bar(utc_ms(2026, 11, 21, 15), 10, 10, 10, 10, 10, 300000);             // a Saturday: outside hours
+    for (Millis t = utc_ms(2026, 11, 17, 14, 30); t < utc_ms(2026, 11, 17, 15); t += 300000) bars << bar(t, 11, 12, 10, 11.5, 100, 300000);
+    std::sort(bars.begin(), bars.end(), [](const BarRec& a, const BarRec& b) { return a.t < b.t; });
+    s.market->write_bars(in.id, SourceInterval::M5, bars);
+    s.market->write_no_trade(in.id, SourceInterval::M5, quiet);
+    // EODHD's data is final up to Tuesday 00:00; after that it may still arrive.
+    s.market->add_coverage(in.id, SourceInterval::M5, utc_ms(2026, 11, 16, 0), utc_ms(2026, 11, 17, 0), 0);
+    s.market->add_coverage(in.id, SourceInterval::M5, utc_ms(2026, 11, 17, 0), QDateTime::currentMSecsSinceEpoch(), 1);
+    history::HistoryService hist(*s.market, cal, master, hub);
+    const SeriesKey key{in.id, Interval::M5, SessionMode::Regular, AdjustMode::Raw, {}};
+    const auto series = hist.build_now(key, utc_ms(2026, 11, 16, 0));
+    REQUIRE(series);
+    CHECK(series->source == "5m");
+    // 11:00-11:30 keeps its six slots, marked missing.
+    for (Millis t = utc_ms(2026, 11, 16, 16); t < utc_ms(2026, 11, 16, 16, 30); t += 300000) {
+        const BarRec* h = bar_at(series, t);
+        REQUIRE(h);
+        CHECK(is_placeholder(*h));
+        CHECK((h->status & kBarMissing));
+        CHECK(std::isnan(h->c));
+    }
+    CHECK(series->missing_slots == 6);
+    // The quiet slot is compressed like a closure: no bar and no placeholder.
+    CHECK(bar_at(series, utc_ms(2026, 11, 16, 17)) == nullptr);
+    // The closing auction is kept and labelled; pre-market is left out of a regular-hours chart; the
+    // Saturday bar is outside trading hours and counted.
+    REQUIRE(bar_at(series, utc_ms(2026, 11, 16, 21)));
+    CHECK((bar_at(series, utc_ms(2026, 11, 16, 21))->status & kBarAuction));
+    CHECK(bar_at(series, utc_ms(2026, 11, 16, 11)) == nullptr);
+    CHECK(series->outside_hours == 1);
+    CHECK(series->notice.contains("outside trading hours"));
+    // Tuesday after 10:00: not yet published (EODHD's data there is not final).
+    const BarRec* p = bar_at(series, utc_ms(2026, 11, 17, 15));
+    REQUIRE(p);
+    CHECK((p->status & kBarPending));
+    CHECK(series->pending_slots > 0);
+    // Placeholders go to indicators as missing bars.
+    CHECK(history::HistoryService::to_ntf(*p, true).missing);
+    CHECK_FALSE(history::HistoryService::to_ntf(*bar_at(series, utc_ms(2026, 11, 16, 14, 30)), true).missing);
+}
+
+TEST_CASE("1-minute data: a short quiet spell is compressed, a long hole is marked; partial bars are incomplete", "[history][gaps]") {
+    TempStores s;
+    hub::DataHub hub;
+    market::MarketCalendar cal(*s.market, SWA_TEST_TZDATA);
+    market::InstrumentMaster master(*s.market, "");
+    Instrument coin;
+    coin.code = "QUIET-USD";
+    coin.exchange = "CC";
+    coin.currency = "USD";
+    coin.id = master.ensure(coin);
+    QVector<BarRec> bars;
+    for (Millis t = utc_ms(2026, 11, 16, 0); t < utc_ms(2026, 11, 16, 2); t += 60000) {
+        if (t >= utc_ms(2026, 11, 16, 0, 30) && t < utc_ms(2026, 11, 16, 0, 40)) continue;  // 10 minutes: quiet
+        if (t >= utc_ms(2026, 11, 16, 1, 0) && t < utc_ms(2026, 11, 16, 1, 20)) continue;   // 20 minutes: missing
+        bars << bar(t, 100, 101, 99, 100.5);
+    }
+    s.market->write_bars(coin.id, SourceInterval::M1, bars);
+    s.market->add_coverage(coin.id, SourceInterval::M1, utc_ms(2026, 11, 16, 0), utc_ms(2026, 11, 16, 2), 0);
+    history::HistoryService hist(*s.market, cal, master, hub);
+    const auto m1 = hist.build_now(SeriesKey{coin.id, Interval::M1, SessionMode::Regular, AdjustMode::Raw, {}}, utc_ms(2026, 11, 16, 0));
+    REQUIRE(m1);
+    CHECK(bar_at(m1, utc_ms(2026, 11, 16, 0, 35)) == nullptr);  // compressed
+    for (Millis t = utc_ms(2026, 11, 16, 1, 0); t < utc_ms(2026, 11, 16, 1, 20); t += 60000) {
+        const BarRec* h = bar_at(m1, t);
+        REQUIRE(h);
+        CHECK((h->status & kBarMissing));
+    }
+    // 15-minute bars from 5-minute data: a missing 5-minute slot makes its bar incomplete; a slot
+    // in which nothing traded does not.
+    Instrument st;
+    st.code = "PART";
+    st.exchange = "US";
+    st.currency = "USD";
+    st.id = master.ensure(st);
+    s.market->negative_put("no1m:PART.US", QDateTime::currentMSecsSinceEpoch() + 86400000LL);
+    QVector<BarRec> b5;
+    for (Millis t = utc_ms(2026, 11, 16, 14, 30); t < utc_ms(2026, 11, 16, 21); t += 300000) {
+        if (t == utc_ms(2026, 11, 16, 15, 5) || t == utc_ms(2026, 11, 16, 15, 20)) continue;
+        b5 << bar(t, 10, 11, 9, 10.5, 100, 300000);
+    }
+    s.market->write_bars(st.id, SourceInterval::M5, b5);
+    s.market->write_no_trade(st.id, SourceInterval::M5, {utc_ms(2026, 11, 16, 15, 20)});
+    s.market->add_coverage(st.id, SourceInterval::M5, utc_ms(2026, 11, 16, 0), utc_ms(2026, 11, 17, 0), 0);
+    const auto m15 = hist.build_now(SeriesKey{st.id, Interval::M15, SessionMode::Regular, AdjustMode::Raw, {}}, utc_ms(2026, 11, 16, 0));
+    REQUIRE(m15);
+    REQUIRE(bar_at(m15, utc_ms(2026, 11, 16, 15, 0)));
+    CHECK((bar_at(m15, utc_ms(2026, 11, 16, 15, 0))->status & kBarIncomplete));        // 10:05 New York missing
+    REQUIRE(bar_at(m15, utc_ms(2026, 11, 16, 15, 15)));
+    CHECK_FALSE((bar_at(m15, utc_ms(2026, 11, 16, 15, 15))->status & kBarIncomplete));  // 10:20 had no trades
+    CHECK_FALSE((bar_at(m15, utc_ms(2026, 11, 16, 14, 30))->status & kBarIncomplete));
+}
+
+TEST_CASE("the chart draws a slot run without data as a band that keeps its width", "[chart][gaps]") {
+    auto series = std::make_shared<BarSeries>();
+    series->interval = Interval::M1;
+    const Millis t0 = utc_ms(2026, 11, 27, 22);
+    for (int i = 0; i < 200; ++i) {
+        BarRec b = bar(t0 + i * 60000LL, 100, 101, 99, 100.5);
+        if (i >= 120 && i < 150) {
+            b.o = b.h = b.l = b.c = kNaN;
+            b.v = kNaN;
+            b.status = i < 140 ? kBarMissing : kBarPending;
+        }
+        series->bars << b;
+    }
+    chart::ChartView v;
+    v.resize(800, 500);
+    v.set_header("BTC-USD.CC", "USD", Interval::M1, 2);
+    v.set_series(series, false);
+    CHECK(v.display_bars().size() == 200);  // the slots keep their places on the axis
+    const auto gaps = v.data_gaps();
+    REQUIRE(gaps.size() == 2);
+    CHECK(gaps[0].first == 120);
+    CHECK(gaps[0].last == 139);
+    CHECK_FALSE(gaps[0].pending);
+    CHECK(gaps[0].trading == 20 * 60000LL);
+    CHECK(gaps[1].pending);
+    v.set_render_log(true);
+    v.grab();
+    CHECK(v.render_log().filter("gap 120..139 missing minutes=20").size() == 1);
+    CHECK(v.render_log().filter("gap 140..149 pending minutes=10").size() == 1);
+}
+
+TEST_CASE("whether a market is open: forex weekends, crypto always, unknown hours never claimed", "[market]") {
+    TempStores s;
+    market::MarketCalendar cal(*s.market, SWA_TEST_TZDATA);
+    const auto utc = [](int d, int h, int m = 0) {
+        return QDateTime(QDate(2026, 11, d), QTime(h, m), QTimeZone::UTC).toMSecsSinceEpoch();
+    };
+    // 27 Nov 2026 is a Friday, 28 a Saturday, 29 a Sunday, 30 a Monday.
+    CHECK(cal.is_open("FOREX", utc(27, 21, 59)) == true);
+    CHECK(cal.is_open("FOREX", utc(27, 22, 0)) == false);  // closes Friday 22:00 UTC
+    CHECK(cal.is_open("FOREX", utc(28, 22, 0)) == false);  // the Saturday of the GBPEUR question
+    CHECK(cal.is_open("FOREX", utc(29, 21, 59)) == false);
+    CHECK(cal.is_open("FOREX", utc(29, 22, 0)) == true);   // opens Sunday 22:00 UTC
+    CHECK(cal.is_open("CC", utc(28, 22, 0)) == true);      // crypto trades every day
+    CHECK(cal.is_open("US", utc(28, 15, 0)) == false);
+    CHECK(cal.is_open("US", utc(30, 15, 0)) == true);      // 10:00 New York on a Monday
+    CHECK_FALSE(cal.is_open("INDX", utc(28, 3, 0)).has_value());  // index hours are not known
+    CHECK_FALSE(cal.is_open("XYZ", utc(30, 3, 0)).has_value());   // nor an unknown exchange's
+    // A forex weekend is not a gap in the data; an index night is never marked either.
+    CHECK(history::trading_time_between(cal.open_calendar("FOREX"), utc(27, 22, 0), utc(29, 22, 0)) == 0);
+    CHECK(history::trading_time_between(cal.open_calendar("FOREX"), utc(27, 21, 0), utc(29, 23, 0)) == 2 * 3600000LL);
+    CHECK(history::trading_time_between(cal.open_calendar("INDX"), utc(27, 21, 0), utc(30, 14, 0)) == 0);
 }
 
 int main(int argc, char** argv) {

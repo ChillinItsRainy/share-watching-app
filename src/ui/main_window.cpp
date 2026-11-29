@@ -180,6 +180,7 @@ void MainWindow::build_panels() {
     watchlist_ = new WatchlistPanel(ctx_);
     portfolio_ = new PortfolioPanel(ctx_);
     triggers_ = new TriggerEventsPanel();
+    auto* live = new LiveSymbolsPanel(ctx_);
     // Each panel is a dock window like a chart window: it can be moved, tabbed with other windows,
     // floated as its own OS window and closed (View menu reopens it). No scroll area: the panels'
     // tables scroll themselves.
@@ -192,6 +193,7 @@ void MainWindow::build_panels() {
     watchlist_dock_ = make("Watchlist", "watchlist-panel", watchlist_);
     portfolio_dock_ = make("Portfolio", "portfolio-panel", portfolio_);
     triggers_dock_ = make("Trigger events", "trigger-events-panel", triggers_);
+    live_dock_ = make("Live symbols", "live-symbols-panel", live);
     for (auto* d : panel_docks())
         connect(d, &ads::CDockWidget::closed, this, &MainWindow::schedule_save);
     dock_panels_default(panel_docks());
@@ -216,15 +218,22 @@ void MainWindow::build_panels() {
 }
 
 void MainWindow::dock_panels_default(const QVector<ads::CDockWidget*>& panels) {
-    // A column on the right: Watchlist, Portfolio, Trigger events from top to bottom.
+    // A column on the right: Watchlist, Portfolio, Trigger events from top to bottom; Live symbols
+    // is a tab next to Trigger events.
     ads::CDockAreaWidget* above = nullptr;
     for (auto* d : panel_docks()) {
         if (!panels.contains(d)) {
-            if (!d->isClosed() && d->dockAreaWidget()) above = d->dockAreaWidget();
+            if (!d->isClosed() && d->dockAreaWidget() && d != live_dock_) above = d->dockAreaWidget();
             continue;
         }
-        above = above ? docks_->addDockWidget(ads::BottomDockWidgetArea, d, above) : docks_->addDockWidget(ads::RightDockWidgetArea, d);
+        if (d == live_dock_ && triggers_dock_->dockAreaWidget() && !triggers_dock_->isClosed()) {
+            docks_->addDockWidgetTabToArea(d, triggers_dock_->dockAreaWidget());
+            triggers_dock_->setAsCurrentTab();
+        } else {
+            above = above ? docks_->addDockWidget(ads::BottomDockWidgetArea, d, above) : docks_->addDockWidget(ads::RightDockWidgetArea, d);
+        }
         d->toggleView(true);
+        if (d == live_dock_ && !triggers_dock_->isClosed()) triggers_dock_->setAsCurrentTab();
     }
     // Default heights 3 : 4 : 1 (the trigger list is usually short).
     QTimer::singleShot(0, this, [this] {

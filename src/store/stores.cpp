@@ -42,6 +42,10 @@ CREATE TABLE dividend (instrument_id INTEGER, ex_date TEXT, value REAL, unadjust
   currency TEXT, payment_date TEXT, PRIMARY KEY (instrument_id, ex_date));
 CREATE TABLE negative_cache (key TEXT PRIMARY KEY, expires_at INTEGER);
 CREATE TABLE api_usage (day TEXT PRIMARY KEY, counted_calls INTEGER, last_user_sync INTEGER, user_json TEXT);
+)SQL",
+    R"SQL(
+CREATE TABLE no_trade (instrument_id INTEGER NOT NULL, interval TEXT NOT NULL, t INTEGER NOT NULL,
+  PRIMARY KEY (instrument_id, interval, t)) WITHOUT ROWID;
 )SQL"};
 
 const std::vector<QString> kUserMigrations = {
@@ -289,6 +293,29 @@ void MarketStore::write_bars(InstrumentId id, SourceInterval iv, const QVector<B
         s.run();
     }
     tx.commit();
+}
+
+void MarketStore::write_no_trade(InstrumentId id, SourceInterval iv, const QVector<Millis>& times) {
+    if (times.isEmpty()) return;
+    std::lock_guard lock(m_);
+    Transaction tx(*db_);
+    auto s = db_->prepare("INSERT OR IGNORE INTO no_trade (instrument_id, interval, t) VALUES (?1, ?2, ?3)");
+    const QString name = source_name(iv);
+    for (const Millis t : times) {
+        s.reset();
+        s.bind(1, id).bind(2, name).bind(3, t);
+        s.run();
+    }
+    tx.commit();
+}
+
+QVector<Millis> MarketStore::read_no_trade(InstrumentId id, SourceInterval iv, Millis from, Millis to) {
+    std::lock_guard lock(m_);
+    QVector<Millis> out;
+    auto s = db_->prepare("SELECT t FROM no_trade WHERE instrument_id = ?1 AND interval = ?2 AND t >= ?3 AND t < ?4 ORDER BY t");
+    s.bind(1, id).bind(2, source_name(iv)).bind(3, from).bind(4, to);
+    while (s.step()) out.push_back(s.i64(0));
+    return out;
 }
 
 QVector<BarRec> MarketStore::read_bars(InstrumentId id, SourceInterval iv, Millis from, Millis to, int limit, bool newest_first) {

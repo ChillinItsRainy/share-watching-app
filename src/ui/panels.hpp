@@ -7,6 +7,7 @@
 #include <QTimer>
 #include <QWidget>
 
+#include <map>
 #include <memory>
 
 #include "base/types.hpp"
@@ -71,6 +72,8 @@ private:
     bool flash_{true};
     QColor up_{38, 166, 154}, down_{239, 83, 80};
     hub::Subscription plan_sub_;  // what Live means on this market-data plan
+    hub::Subscription muted_sub_;
+    QStringList muted_;           // switched off in the Live symbols panel
 };
 
 // Sets a Live toggle's tooltip for the plan (stream, delayed polling), or disables it when the
@@ -108,6 +111,32 @@ private:
 struct TriggerEvent {
     Millis time{0};
     QString symbol, window_title, window_id, layer, message;
+};
+
+// Live symbols: every symbol something wants live (chart windows, watchlist, portfolio, currency
+// conversion), how it is fed (real-time stream slot or delayed polling) and who uses it. Its Live
+// toggle switches a symbol off everywhere: it then takes no stream slot and is not polled, and the
+// windows that use it show their last prices with "Live off".
+class LiveSymbolsPanel : public QWidget {
+    Q_OBJECT
+public:
+    explicit LiveSymbolsPanel(AppContext& ctx, QWidget* parent = nullptr);
+    void set_muted(const QString& name, bool muted);  // as the row's Live toggle does
+    QStringList muted() const { return muted_; }
+
+private:
+    void rebuild(const QVector<hub::LiveSymbol>& rows);
+    void refresh_feeds();
+    QString feed_text(const hub::LiveSymbol& s) const;
+
+    AppContext& ctx_;
+    QLabel* summary_;
+    class QTreeWidget* tree_;
+    QVector<hub::LiveSymbol> rows_;
+    QStringList muted_;
+    QHash<InstrumentId, hub::FeedStatus> feeds_;
+    std::map<InstrumentId, hub::Subscription> feed_subs_;
+    hub::Subscription rows_sub_, muted_sub_;
 };
 
 class TriggerEventsPanel : public QWidget {

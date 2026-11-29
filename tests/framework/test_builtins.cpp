@@ -217,6 +217,43 @@ TEST_CASE("plugin ABI round trip matches the in-process study", "[plugin]") {
     REQUIRE(engine.shutdown());
 }
 
+TEST_CASE("a missing bar crosses the plugin interface and gives the same values in-process", "[plugin][missing]") {
+    const std::string path = std::string(NTF_TEST_PLUGIN_DIR) + "/test_swa_ma.ntfplugin.dll";
+    auto mod = plugin::PluginModule::load(path, plugin::TrustDecision{true, "test"});
+    REQUIRE(mod);
+    auto bars = ntf_test::closes({1, 2, 3, 4, 5, 6, 7, 8, 9, 10});
+    bars[4] = data::Bar::missing_slot(bars[4].time_open, bars[4].time_close);
+    auto engine = Engine::create(EngineConfig{}).value();
+    auto prov = std::make_shared<ntf_test::VectorProvider>();
+    prov->bars = bars;
+    REQUIRE(engine.add_market_data_provider(prov));
+    StudyConfig cfg;
+    cfg.data_context.provider_id = "test";
+    cfg.data_context.symbol = "TEST";
+    cfg.data_context.timeframe = Timeframe::minutes(1);
+    cfg.input_overrides_json = R"({"length": 3})";
+    auto h = plugin::create_plugin_study(engine, mod.value(), cfg);
+    REQUIRE(h);
+    auto model = engine.run_to_completion(h.value());
+    REQUIRE(model);
+    const auto& v = ntf_test::plot_values(model.value(), 1);
+    REQUIRE(v.size() == 10);
+    // SMA(3): no value while the window holds the missing slot (indices 4, 5, 6).
+    CHECK(v[3] == Approx(3.0));
+    CHECK(std::isnan(v[4]));
+    CHECK(std::isnan(v[5]));
+    CHECK(std::isnan(v[6]));
+    CHECK(v[7] == Approx(7.0));
+    auto ref = ntf_test::run_static<MaStudy>(bars, R"({"length": 3})");
+    const auto& rv = ntf_test::plot_values(ref, 1);
+    for (std::size_t i = 0; i < v.size(); ++i) {
+        if (std::isnan(rv[i])) CHECK(std::isnan(v[i]));
+        else CHECK(v[i] == Approx(rv[i]));
+    }
+    REQUIRE(engine.destroy_study(h.value()));
+    REQUIRE(engine.shutdown());
+}
+
 TEST_CASE("plugin realtime updates replace the provisional bar", "[plugin]") {
     const std::string path = std::string(NTF_TEST_PLUGIN_DIR) + "/test_swa_ma.ntfplugin.dll";
     auto mod = plugin::PluginModule::load(path, plugin::TrustDecision{true, "test"});

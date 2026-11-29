@@ -113,6 +113,12 @@ WatchlistPanel::WatchlistPanel(AppContext& ctx, QWidget* parent) : QWidget(paren
     });
     if (ctx_.hub)
         plan_sub_ = ctx_.hub->subscribe(hub::PlanTopic{}, this, [this](const hub::PlanFeatures& f) { apply_plan_to_live_button(live_, f); });
+    setProperty("swaLiveUser", "Watchlist");  // named in the Live symbols panel
+    if (ctx_.hub)
+        muted_sub_ = ctx_.hub->subscribe(hub::LiveMutedTopic{}, this, [this](const QStringList& names) {
+            muted_ = names;
+            for (int r = 0; r < int(rows_.size()); ++r) update_row(r);
+        });
     connect(display_, &QToolButton::toggled, this, [this](bool hidden) {
         table_->setVisible(!hidden);
         display_->setText(hidden ? "Show" : "Hide");
@@ -225,7 +231,8 @@ void WatchlistPanel::update_row(int r) {
     const double pct = open != 0 ? 100.0 * chg / open : kNaN;
     const int dec = row.item.decimals >= 0 ? row.item.decimals : decimals_;
     QString status;
-    if (!row.has_snap) status = "…";
+    if (muted_.contains(row.in.symbol())) status = "Live off";
+    else if (!row.has_snap) status = "…";
     else if (s.source == "demo") status = "Demo";
     else if (s.live) status = "Live";
     else if (s.source == "delayed") status = QString("Delayed %1 min").arg(s.delay_minutes);
@@ -733,6 +740,111 @@ void PortfolioPanel::import_csv() {
 }
 
 // ================================================================ trigger events
+// ================================================================ live symbols
+LiveSymbolsPanel::LiveSymbolsPanel(AppContext& ctx, QWidget* parent) : QWidget(parent), ctx_(ctx) {
+    auto* v = new QVBoxLayout(this);
+    v->setContentsMargins(2, 2, 2, 2);
+    summary_ = new QLabel(this);
+    summary_->setWordWrap(true);
+    v->addWidget(summary_);
+    tree_ = new QTreeWidget(this);
+    tree_->setColumnCount(4);
+    tree_->setHeaderLabels({"Symbol", "Live", "Feed", "Used by"});
+    tree_->setRootIsDecorated(false);
+    tree_->setToolTip("Every symbol something wants live. Switch one off to free its stream slot: it is then "
+                      "not streamed or polled anywhere, and its windows keep their last prices.");
+    v->addWidget(tree_);
+    if (!ctx_.hub) return;
+    muted_sub_ = ctx_.hub->subscribe(hub::LiveMutedTopic{}, this, [this](const QStringList& names) {
+        muted_ = names;
+        rebuild(rows_);
+    });
+    rows_sub_ = ctx_.hub->subscribe(hub::LiveSymbolsTopic{}, this, [this](const QVector<hub::LiveSymbol>& rows) { rebuild(rows); });
+    rebuild({});
+}
+
+void LiveSymbolsPanel::set_muted(const QString& name, bool muted) {
+    QStringList list = ctx_.hub ? ctx_.hub->last(hub::LiveMutedTopic{}).value_or(QStringList()) : muted_;
+    if (muted == list.contains(name)) return;
+    if (muted) list << name;
+    else list.removeAll(name);
+    list.sort();
+    if (ctx_.hub) ctx_.hub->publish(hub::LiveMutedTopic{}, list);
+}
+
+QString LiveSymbolsPanel::feed_text(const hub::LiveSymbol& s) const {
+    if (s.muted || muted_.contains(s.name)) return "Off";
+    if (s.instrument == 0) return "Currency rate";
+    const auto it = feeds_.find(s.instrument);
+    if (it == feeds_.end()) return "Starting…";
+    const QString& st = it->state;
+    if (st == "live") return "Real-time stream";
+    if (st == "delayed") return it->delay_minutes > 0 ? QString("Delayed quotes (%1 min), polled").arg(it->delay_minutes) : QString("Delayed quotes, polled");
+    if (st == "demo") return "Demo feed";
+    if (st == "connecting") return "Connecting…";
+    if (st == "off") return "Starting…";  // switched back on, waiting for the feed
+    return st.isEmpty() ? QString("…") : st;
+}
+
+void LiveSymbolsPanel::rebuild(const QVector<hub::LiveSymbol>& rows) {
+    rows_ = rows;
+    // Feed state of each instrument row (watching it creates no demand).
+    QSet<InstrumentId> ids;
+    for (const auto& r : rows_)
+        if (r.instrument) ids.insert(r.instrument);
+    for (auto it = feed_subs_.begin(); it != feed_subs_.end();)
+        if (!ids.contains(it->first)) {
+            feeds_.remove(it->first);
+            it = feed_subs_.erase(it);
+        } else {
+            ++it;
+        }
+    for (const InstrumentId id : ids)
+        if (!feed_subs_.count(id))
+            feed_subs_.emplace(id, ctx_.hub->subscribe(hub::FeedStatusTopic{id}, this, [this, id](const hub::FeedStatus& f) {
+                feeds_[id] = f;
+                refresh_feeds();
+            }));
+    tree_->clear();
+    for (const auto& r : rows_) {
+        const bool off = r.muted || muted_.contains(r.name);
+        auto* it = new QTreeWidgetItem({r.name.startsWith("fx:") ? r.name.mid(3) + " (FX)" : r.name, QString(), feed_text(r),
+                                        r.users.isEmpty() ? QString("(nothing now)") : r.users.join(", ")});
+        it->setData(0, Qt::UserRole, r.name);
+        it->setToolTip(3, r.users.join("\n"));
+        tree_->addTopLevelItem(it);
+        auto* b = tool(off ? "Off" : "On", QString(), tree_, true);
+        b->setChecked(!off);
+        b->setToolTip(off ? "Switched off: " + r.name + " is not streamed or polled. Click to switch live updates back on."
+                          : "Switch live updates for " + r.name + " off everywhere (frees its stream slot)");
+        const QString name = r.name;
+        connect(b, &QToolButton::toggled, this, [this, name](bool on) { set_muted(name, !on); });
+        tree_->setItemWidget(it, 1, b);
+    }
+    for (int c = 0; c < 3; ++c) tree_->resizeColumnToContents(c);
+    refresh_feeds();
+}
+
+void LiveSymbolsPanel::refresh_feeds() {
+    int streamed = 0, polled = 0, off = 0;
+    for (int i = 0; i < tree_->topLevelItemCount(); ++i) {
+        auto* it = tree_->topLevelItem(i);
+        const QString name = it->data(0, Qt::UserRole).toString();
+        for (const auto& r : rows_)
+            if (r.name == name) {
+                const QString f = feed_text(r);
+                it->setText(2, f);
+                if (f == "Off") ++off;
+                else if (f == "Real-time stream") ++streamed;
+                else if (f.startsWith("Delayed")) ++polled;
+                break;
+            }
+    }
+    const int slots = ctx_.user ? ctx_.user->setting("ws_slots", 50).toInt() : 50;
+    summary_->setText(rows_.isEmpty() ? QString("Nothing is live. Charts, the watchlist and the portfolio ask for live prices; they are listed here.")
+                                      : QString("Streaming %1 of %2 slots · %3 polled · %4 switched off").arg(streamed).arg(slots).arg(polled).arg(off));
+}
+
 TriggerEventsPanel::TriggerEventsPanel(QWidget* parent) : QWidget(parent) {
     auto* v = new QVBoxLayout(this);
     v->setContentsMargins(2, 2, 2, 2);

@@ -85,6 +85,7 @@ public:
             return {};
         }
         const auto& bar = ctx.market().bar();
+        if (bar.missing) return {};  // no data for this slot (the level waits for the first real bar)
         for (int k = 0; k < 2; ++k) {
             if (!show_[k]) continue;
             const auto inst = cal_[k].instance_at(bar.time_open);

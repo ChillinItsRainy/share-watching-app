@@ -118,6 +118,7 @@ public:
         }
         if (!computed_) return {};
         const auto& bar = ctx.market().bar();
+        if (bar.missing) return {};  // no data for this slot: VWAP and its bands are missing here
         const std::int64_t key = period_key(ctx, bar.time_open);
         Acc& acc = ctx.state().modify(acc_);
         if (key != acc.key) acc = Acc{key};

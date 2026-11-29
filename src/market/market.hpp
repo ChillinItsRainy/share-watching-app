@@ -68,6 +68,9 @@ struct ExchangeSessions {
     trading::time::SessionSpec regular;
     trading::time::SessionSpec extended;
     bool all_day{false};
+    // False where the sessions are a placeholder (indices, money market, commodities, an exchange
+    // with no details yet): the app then never claims the market is open or closed.
+    bool hours_known{true};
 };
 
 class MarketCalendar {
@@ -76,20 +79,36 @@ public:
     ExchangeSessions sessions(const QString& exchange) const;
     std::shared_ptr<const trading::time::TimeZone> zone(const QString& name) const;
     trading::time::SessionCalendar calendar(const QString& exchange, SessionMode mode) const;
+    // When the market actually trades, for "market closed" badges, gaps in the data and silent
+    // streams. Same as calendar() except: FOREX trades Sunday 22:00 to Friday 22:00 UTC (its bars
+    // keep UTC days, so calendar() lists it as always open), and it is invalid where the trading
+    // hours are not known (ExchangeSessions::hours_known).
+    trading::time::SessionCalendar open_calendar(const QString& exchange, SessionMode mode = SessionMode::Regular) const;
+    // Whether the market is open at t; nullopt where the trading hours are not known.
+    std::optional<bool> is_open(const QString& exchange, Millis t, SessionMode mode = SessionMode::Regular) const;
     // Daily bar time: the trading date's regular-session open in exchange time, as UTC (design §6.2).
     Millis daily_bar_time(const QString& exchange, const QDate& date) const;
     QDate trading_date(const QString& exchange, Millis t) const;
     trading::data::SymbolInfo symbol_info(const Instrument& in) const;
     const trading::time::TzDatabase& tzdb() const { return tzdb_; }
     void invalidate(const QString& exchange);
-    // Exchange-details JSON -> sessions (v2 pre/after-market when present; else built-in US extended).
+    // Exchange details (the normalised form ExchangeDetailsLoader stores, design §6.4) -> sessions:
+    // regular hours with any lunch break, pre-market and after-hours (extended session), working days,
+    // holidays and early closes. Missing parts keep the built-in values.
     static ExchangeSessions from_details(const QString& exchange, const QJsonObject& details);
+    // Called (from any thread) for an exchange whose details are missing or over 30 days old, at most
+    // once per exchange and session; the app fetches them and calls invalidate().
+    void set_details_wanted(std::function<void(const QString& exchange)> f) { details_wanted_ = std::move(f); }
+    // Built-in only: forex and crypto, and placeholders whose hours EODHD does not publish.
+    static bool builtin_only(const QString& exchange);
 
 private:
     store::MarketStore& store_;
     trading::time::TzDatabase tzdb_;
     mutable std::mutex m_;
     mutable QHash<QString, ExchangeSessions> cache_;
+    mutable QSet<QString> asked_;
+    std::function<void(const QString&)> details_wanted_;
 };
 
 ExchangeSessions builtin_sessions(const QString& exchange);

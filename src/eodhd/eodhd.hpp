@@ -192,6 +192,13 @@ public:
     void exchanges(std::function<void(QVector<ExchangeInfo>, QString)> cb);
     void exchange_symbols(const QString& exchange, std::function<void(QVector<Instrument>, QString)> cb);
     void exchange_details(const QString& exchange, std::function<void(ExchangeHours, QJsonObject, QString)> cb);
+    // An exchange's trading calendar in the normalised form MarketCalendar::from_details reads:
+    // {source, Timezone, Open, Close, WorkingDays, PreMarketOpen, PreMarketClose, AfterHoursOpen,
+    //  AfterHoursClose, LunchBreakStart, LunchBreakEnd, Holidays: [date], EarlyCloses: {date: time}}.
+    // v2 exchange details (pre-market, after-hours, lunch breaks, this year's holidays and early
+    // closes) where EODHD has them, merged with v1's holidays and early closes between `from` and `to`.
+    void exchange_calendar(const QString& exchange, const QDate& from, const QDate& to, std::function<void(QJsonObject, QString)> cb);
+    static QJsonObject merge_exchange_calendar(const QJsonObject& v2_data, const QJsonObject& v1);
     void splits(const QString& symbol, std::function<void(QVector<SplitDto>, QString)> cb);
     void dividends(const QString& symbol, std::function<void(QVector<DividendDto>, QString)> cb);
     void id_mapping_isin(const QString& isin, std::function<void(QVector<Instrument>, QString)> cb);

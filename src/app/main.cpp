@@ -158,6 +158,7 @@ int main(int argc, char** argv) {
     std::unique_ptr<app::EodhdSymbolProvider> eod_symbols;
     std::unique_ptr<app::EodhdLiveProvider> eod_live;
     std::unique_ptr<app::PlanMonitor> plan;
+    std::unique_ptr<app::ExchangeDetailsLoader> exchange_details;
     market::ILiveProvider* live_provider = nullptr;
     if (demo) {
         demo_market = std::make_unique<demo::DemoMarket>(hub, calendar);
@@ -188,6 +189,8 @@ int main(int argc, char** argv) {
         eod_live->set_slots(user->setting("ws_slots", 50).toInt());
         eod_live->set_poll_seconds(user->setting("poll_seconds", 60).toInt());
         history.set_provider(eod_history.get());
+        // Trading calendars (hours, extended hours, holidays, early closes) from EODHD (design §6.4).
+        exchange_details = std::make_unique<app::ExchangeDetailsLoader>(*client, *market_db, calendar, history);
         master.set_symbol_provider(eod_symbols.get());
         live_provider = eod_live.get();
         // What the plan allows (real-time streams, intraday, delayed quotes, end-of-day): learnt at
@@ -203,6 +206,12 @@ int main(int argc, char** argv) {
         master.ensure_exchange_master("FOREX");
     }
     app::LiveCoordinator live(hub, master, live_bars, live_provider);
+    fx.setProperty("swaLiveUser", "Currency conversion");  // named in the Live symbols panel
+    // Symbols switched off in the Live symbols panel are remembered between sessions.
+    hub.publish(hub::LiveMutedTopic{}, user->setting("live_muted", QStringList()).toStringList());
+    auto muted_saver = hub.subscribe(hub::LiveMutedTopic{}, &app, [&user](const QStringList& names) {
+        user->set_setting("live_muted", names);
+    });
 
     if (cli.isSet(check_plan_opt)) {
         // Reports what the key's EODHD plan allows (no API calls are spent) and exits.
@@ -250,6 +259,7 @@ int main(int argc, char** argv) {
     qInfo().noquote() << "Indicator toolchain:" << builds.toolchain().describe() << "SDK:" << base::Paths::sdk_dir();
 
     portfolio::PortfolioService portfolio(*user, *market_db, master, fx, quotes, hub);
+    portfolio.setProperty("swaLiveUser", "Portfolio");
 
     ui::AppContext ctx;
     ctx.hub = &hub;

@@ -73,6 +73,12 @@ public:
     void set_base_mode(bool on);
     void go_to_time(Millis t);
     void set_theme(const chart::Theme& t);
+    // Live (toolbar toggle, saved with the window): off releases this window's live-feed demand
+    // (stream slots are limited) and the chart shows stored history only. A symbol switched off in
+    // the Live symbols panel is treated the same in every window.
+    void set_live(bool on);
+    bool live() const { return live_on_; }
+    bool live_effective() const { return live_on_ && !muted_; }
 
     QJsonObject state() const;
     void restore(const QJsonObject& o);
@@ -164,6 +170,8 @@ private:
     int next_z(chart::LayerKind kind) const;
     QVector<PlotChoice> plot_choices(QVector<QPair<QString, QString>>* alerts) const;
     void update_badges();
+    void update_live_demand();                    // (re)subscribes or releases this window's live demand
+    BarSeriesPtr shown(BarSeriesPtr s) const;     // without the live tail while live is off
     void update_empty_hint();  // tells an empty chart why it is empty (demo mode, no key, limit, error)
     // Locks out what the plan lacks: intraday intervals (switching to daily) and extended hours.
     void apply_plan(const hub::PlanFeatures& f);
@@ -194,6 +202,7 @@ private:
     QToolButton* type_btn_;
     QToolButton* currency_btn_;
     QToolButton* session_btn_;
+    QToolButton* live_btn_;
     QToolButton* link_btn_;
     QToolButton* layers_btn_;
     QToolButton* draw_btn_;
@@ -201,6 +210,10 @@ private:
     hub::Subscription live_demand_;
     hub::Subscription feed_sub_;
     hub::Subscription plan_sub_;
+    hub::Subscription muted_sub_;
+    QStringList muted_names_;  // switched off in the Live symbols panel
+    bool live_on_{true};
+    bool muted_{false};        // this window's symbol is switched off in the Live symbols panel
     hub::Subscription budget_sub_;
     QString last_fetch_error_;
     bool budget_exhausted_{false};

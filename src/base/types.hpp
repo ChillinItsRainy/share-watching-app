@@ -64,9 +64,27 @@ struct BarRec {
     double o{0}, h{0}, l{0}, c{0};
     double v{kNaN};
     double adj_c{kNaN};
-    quint8 status{0};  // 0 final, 1 provisional
+    quint8 status{0};  // kBar* bits; 0 = final
     bool has_volume() const { return std::isfinite(v); }
 };
+
+// BarRec::status bits (design §6.4).
+constexpr quint8 kBarProvisional = 1;  // may still change (recent, or built from the live feed)
+constexpr quint8 kBarNoTrade = 2;      // EODHD's empty row: market open, nothing traded (no prices; never a chart bar)
+constexpr quint8 kBarKagiYang = 4;     // Kagi transform: a yang (thick) segment
+constexpr quint8 kBarMissing = 8;      // placeholder: market open, but no data from EODHD
+constexpr quint8 kBarPending = 16;     // placeholder: market open, not yet published by EODHD
+constexpr quint8 kBarAuction = 32;     // closing auction, stamped just after the regular close
+constexpr quint8 kBarExtended = 64;    // pre-market or after-hours
+constexpr quint8 kBarIncomplete = 128; // built from fewer source bars than the market was open for
+inline bool is_placeholder(const BarRec& b) { return (b.status & (kBarMissing | kBarPending)) != 0; }
+inline bool is_provisional(const BarRec& b) { return (b.status & kBarProvisional) != 0; }
+// The last bar with prices, skipping placeholders (nth = 1 gives the one before it); nullptr if none.
+inline const BarRec* last_real(const QVector<BarRec>& bars, int nth = 0) {
+    for (int i = bars.size() - 1; i >= 0; --i)
+        if (!is_placeholder(bars[i]) && nth-- == 0) return &bars[i];
+    return nullptr;
+}
 
 struct BarSeries {
     InstrumentId instrument{0};
@@ -89,6 +107,8 @@ struct BarSeries {
     bool synthetic{false};
     QString source;                          // "1m", "5m", "1h", "1d"
     QString notice;                          // e.g. "not available at this resolution for this range"
+    int outside_hours{0};                    // source bars outside trading hours, not shown
+    int missing_slots{0}, pending_slots{0};  // placeholders among `bars`
     quint64 revision{0};
 };
 using BarSeriesPtr = std::shared_ptr<const BarSeries>;

@@ -3,6 +3,7 @@
 
 #include <QCryptographicHash>
 #include <QDateTime>
+#include <QPointer>
 #include <QDebug>
 #include <QMetaObject>
 #include <QTimeZone>
@@ -81,13 +82,8 @@ void EodhdLiveProvider::set_silence_check(int silence_ms, int interval_ms) {
 
 bool EodhdLiveProvider::market_open(const QString& exchange, qint64 now) const {
     if (!cal_ || exchange.isEmpty()) return false;
-    if (exchange == "FOREX") {
-        // Forex trades from Sunday 22:00 to Friday 22:00 UTC (the calendar lists it as always open).
-        const QDateTime u = QDateTime::fromMSecsSinceEpoch(now, QTimeZone::UTC);
-        const int dow = u.date().dayOfWeek(), h = u.time().hour();
-        return !(dow == 6 || (dow == 7 && h < 22) || (dow == 5 && h >= 22));
-    }
-    return bool(cal_->calendar(exchange, SessionMode::Regular).instance_at(now));
+    // Forex: Sunday 22:00 to Friday 22:00 UTC. Unknown trading hours count as open.
+    return cal_->is_open(exchange, now).value_or(true);
 }
 
 void EodhdLiveProvider::check_silent() {
@@ -364,35 +360,107 @@ LiveCoordinator::LiveCoordinator(hub::DataHub& hub, market::InstrumentMaster& ma
             debounce_.start();
         });
     });
+    muted_sub_ = hub_.subscribe(hub::LiveMutedTopic{}, this, [this](const QStringList& names) {
+        muted_ = names;
+        debounce_.start();
+    });
 }
 
 LiveCoordinator::~LiveCoordinator() { hub_.set_demand_listener(nullptr); }
 
+ExchangeDetailsLoader::ExchangeDetailsLoader(eodhd::EodhdClient& client, store::MarketStore& store, market::MarketCalendar& calendar,
+                                             history::HistoryService& history, QObject* parent)
+    : QObject(parent), client_(client), store_(store), calendar_(calendar), history_(history) {
+    calendar_.set_details_wanted([this](const QString& exchange) {
+        QMetaObject::invokeMethod(this, [this, exchange] { fetch(exchange); }, Qt::QueuedConnection);
+    });
+}
+
+void ExchangeDetailsLoader::fetch(const QString& exchange) {
+    const QDate to(QDate::currentDate().year() + 1, 12, 31);
+    QPointer<ExchangeDetailsLoader> self(this);
+    client_.exchange_calendar(exchange, QDate(2016, 1, 1), to, [self, exchange](QJsonObject cal, QString err) {
+        QMetaObject::invokeMethod(self, [self, exchange, cal, err] {
+            if (!self) return;
+            if (!err.isEmpty() || cal.isEmpty()) {
+                qWarning().noquote() << "Exchange details for" << exchange << "unavailable:" << err << "- using built-in hours";
+                return;
+            }
+            store::ExchangeRow row = self->store_.exchange(exchange).value_or(store::ExchangeRow{});
+            row.code = exchange;
+            row.details = cal;
+            row.details_fetched_at = QDateTime::currentMSecsSinceEpoch();
+            if (row.timezone.isEmpty()) row.timezone = cal["Timezone"].toString();
+            self->store_.upsert_exchange(row);
+            self->calendar_.invalidate(exchange);
+            qInfo().noquote() << "Exchange details for" << exchange << "(" + cal["source"].toString() + "):" << cal["Open"].toString() << "-"
+                              << cal["Close"].toString() << cal["Timezone"].toString() << "| pre-market" << cal["PreMarketOpen"].toString()
+                              << "| after-hours to" << cal["AfterHoursClose"].toString() << "|" << cal["Holidays"].toArray().size()
+                              << "holidays," << cal["EarlyCloses"].toObject().size() << "early closes";
+            self->history_.reload_exchange(exchange);
+        });
+    });
+}
+
 void LiveCoordinator::apply() {
     QHash<InstrumentId, int> inst;
     QHash<QString, int> fx;
+    QHash<QString, QStringList> users;  // LiveSymbol name -> who wants it
+    QHash<QString, InstrumentId> ids;
     for (auto it = demand_.begin(); it != demand_.end(); ++it) {
         const QString kind = it.key().section('|', 0, 0), key = it.key().section('|', 1);
         if (kind == "fx") {
             auto& p = fx[key];
             p = p == 0 ? it.value() : std::min(p, it.value());
+            users["fx:" + key] << hub_.demand_users(kind, key);
         } else {
             const InstrumentId id = key.toLongLong();
             if (id <= 0) continue;
             auto& p = inst[id];
             p = p == 0 ? it.value() : std::min(p, it.value());
+            if (auto in = master_.by_id(id)) {
+                users[in->symbol()] << hub_.demand_users(kind, key);
+                ids[in->symbol()] = id;
+            }
         }
     }
     QVector<QPair<Instrument, int>> list;
-    QSet<InstrumentId> now;
+    QSet<InstrumentId> now, held;
     for (auto it = inst.begin(); it != inst.end(); ++it) {
         if (auto in = master_.by_id(it.key())) {
+            if (muted_.contains(in->symbol())) {
+                held.insert(it.key());  // switched off: nothing is streamed or polled for it
+                continue;
+            }
             list.push_back({*in, it.value()});
             now.insert(it.key());
         }
     }
     QVector<QPair<QString, int>> fx_list;
-    for (auto it = fx.begin(); it != fx.end(); ++it) fx_list.push_back({it.key(), it.value()});
+    for (auto it = fx.begin(); it != fx.end(); ++it)
+        if (!muted_.contains("fx:" + it.key())) fx_list.push_back({it.key(), it.value()});
+    // Switched-off symbols say so wherever their feed state is shown.
+    for (auto id : held)
+        if (!muted_ids_.contains(id))
+            hub_.publish(hub::FeedStatusTopic{id}, hub::FeedStatus{id, "off", "Live updates switched off in the Live symbols panel", 0});
+    muted_ids_ = held;
+    // The Live symbols panel: everything wanted live, plus switched-off symbols nothing wants now.
+    QVector<hub::LiveSymbol> rows;
+    for (auto it = users.begin(); it != users.end(); ++it) {
+        QStringList u = it.value();
+        u.removeDuplicates();
+        u.sort(Qt::CaseInsensitive);
+        rows.push_back({it.key(), ids.value(it.key()), u, muted_.contains(it.key())});
+    }
+    for (const QString& m : muted_)
+        if (!users.contains(m)) {
+            InstrumentId id = 0;
+            if (!m.startsWith("fx:"))
+                if (auto r = master_.resolve(m)) id = r->id;
+            rows.push_back({m, id, {}, true});
+        }
+    std::sort(rows.begin(), rows.end(), [](const hub::LiveSymbol& a, const hub::LiveSymbol& b) { return a.name < b.name; });
+    hub_.publish(hub::LiveSymbolsTopic{}, rows);
     for (auto id : now)
         if (!tracked_.contains(id)) builder_.track(id);
     for (auto id : tracked_)

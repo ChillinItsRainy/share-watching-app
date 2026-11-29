@@ -549,10 +549,25 @@ ChartWindow::ChartWindow(AppContext& ctx, const QString& id, QWidget* parent) : 
     apply_layers(false);
     if (ctx_.hub)
         plan_sub_ = ctx_.hub->subscribe(hub::PlanTopic{}, this, [this](const hub::PlanFeatures& f) { apply_plan(f); });
+    if (ctx_.hub)
+        muted_sub_ = ctx_.hub->subscribe(hub::LiveMutedTopic{}, this, [this](const QStringList& names) {
+            muted_names_ = names;
+            const bool m = in_.valid() && names.contains(in_.symbol());
+            if (m == muted_) return;
+            muted_ = m;
+            update_live_demand();
+            if (series_open_) view_->set_series(shown(ctx_.history->snapshot(open_key_)), true);
+            update_badges();
+        });
+    // The badge follows the market opening and closing.
+    auto* market_clock = new QTimer(this);
+    market_clock->setInterval(30000);
+    connect(market_clock, &QTimer::timeout, this, &ChartWindow::update_badges);
+    market_clock->start();
     repaint_.setSingleShot(true);
     repaint_.setInterval(33);  // charts repaint at most ~30 Hz (design §4.4)
     connect(&repaint_, &QTimer::timeout, this, [this] {
-        if (series_open_) view_->set_series(ctx_.history->snapshot(open_key_), true);
+        if (series_open_) view_->set_series(shown(ctx_.history->snapshot(open_key_)), true);
         view_->invalidate();
         check_triggers();
     });
@@ -694,6 +709,12 @@ void ChartWindow::build_toolbar(QWidget* bar) {
     h->addWidget(currency_btn_);
     session_btn_ = tbtn("RTH", "Session: Regular or Extended (intraday)", bar, true);
     h->addWidget(session_btn_);
+    live_btn_ = tbtn("Live", "Live: update this chart from the live feed. Off frees the symbol's live slot "
+                             "(at most 50 symbols stream at once) unless something else uses it; the chart then "
+                             "shows stored history only. See View > Live symbols.", bar, true);
+    live_btn_->setChecked(true);
+    connect(live_btn_, &QToolButton::toggled, this, [this](bool on) { set_live(on); });
+    h->addWidget(live_btn_);
     auto* ind = tbtn("ƒx Indicators", "Add an indicator to the selected indicator layer", bar);
     h->addWidget(ind);
     draw_btn_ = tbtn("✎", "Drawing tools (new drawings go on the selected drawings layer)", bar);
@@ -827,11 +848,12 @@ void ChartWindow::open_series() {
     update_empty_hint();
     open_key_ = key();
     series_open_ = true;
+    muted_ = muted_names_.contains(in_.symbol());
     auto snap = ctx_.history->open(open_key_);
-    view_->set_series(snap, false);
+    view_->set_series(shown(snap), false);
     const int dec = in_.exchange == "FOREX" ? 5 : -1;
     QString ccy = currency_ == CurrencyMode::Base ? ctx_.fx->base_currency() + " (converted)" : in_.currency;
-    view_->set_header(in_.code + "." + in_.exchange + "  " + in_.name, ccy, iv_, dec >= 0 ? dec : (snap && !snap->bars.isEmpty() ? auto_decimals(snap->bars.back().c) : 2));
+    view_->set_header(in_.code + "." + in_.exchange + "  " + in_.name, ccy, iv_, dec >= 0 ? dec : (snap && last_real(snap->bars) ? auto_decimals(last_real(snap->bars)->c) : 2));
     const bool base = currency_ == CurrencyMode::Base;
     view_->set_drawings_read_only(base, "Drawings are displayed converted and are read-only in base-currency mode; switch to Actual to edit them");
     if (base) {
@@ -844,22 +866,57 @@ void ChartWindow::open_series() {
     } else {
         view_->set_price_converter(nullptr);
     }
-    // Live demand: chart windows at an intraday interval have the highest priority (design §5.3).
-    live_demand_ = ctx_.hub->subscribe(hub::TradeTopic{in_.id}, this, [](const hub::TradeEvent&) {}, hub::Throttle::latest(1000),
-                                       interval_intraday(iv_) ? hub::ChartDemand : hub::WatchlistDemand);
+    setProperty("swaLiveUser", "Chart: " + title());  // named in the Live symbols panel
+    update_live_demand();
     feed_sub_ = ctx_.hub->subscribe(hub::FeedStatusTopic{in_.id}, this, [this](const hub::FeedStatus& f) {
         feed_state_ = f.state == "delayed" ? QString("Delayed %1 min").arg(f.delay_minutes) : f.state == "live" ? QString("Live")
-                      : f.state == "demo" ? QString("Demo feed") : f.state;
+                      : f.state == "demo" ? QString("Demo feed") : f.state == "off" ? QString() : f.state;
         update_badges();
     });
     update_badges();
     Q_EMIT title_changed(title());
 }
 
+void ChartWindow::update_live_demand() {
+    if (!ctx_.hub || !in_.valid() || !live_effective()) {
+        live_demand_.reset();
+        return;
+    }
+    // Live demand: chart windows at an intraday interval have the highest priority (design §5.3).
+    live_demand_ = ctx_.hub->subscribe(hub::TradeTopic{in_.id}, this, [](const hub::TradeEvent&) {}, hub::Throttle::latest(1000),
+                                       interval_intraday(iv_) ? hub::ChartDemand : hub::WatchlistDemand);
+}
+
+BarSeriesPtr ChartWindow::shown(BarSeriesPtr s) const {
+    if (!s || live_effective() || s->tail.isEmpty()) return s;
+    auto h = std::make_shared<BarSeries>(*s);  // bars are implicitly shared: no copy of the history
+    h->tail.clear();
+    h->replace_last = false;
+    return h;
+}
+
+void ChartWindow::set_live(bool on) {
+    if (on == live_on_) return;
+    live_on_ = on;
+    live_btn_->blockSignals(true);
+    live_btn_->setChecked(on);
+    live_btn_->blockSignals(false);
+    update_live_demand();
+    if (series_open_) view_->set_series(shown(ctx_.history->snapshot(open_key_)), true);
+    update_badges();
+    Q_EMIT state_changed();
+}
+
 void ChartWindow::update_badges() {
     QStringList b;
     if (in_.synthetic) b << "DEMO DATA (synthetic)";
-    if (!feed_state_.isEmpty()) b << feed_state_;
+    // The market state comes first: a live stream slot says nothing about whether anything trades.
+    const bool closed = in_.valid() && !in_.synthetic && ctx_.calendar &&
+                        !ctx_.calendar->is_open(in_.exchange, QDateTime::currentMSecsSinceEpoch(), session_).value_or(true);
+    if (!live_on_) b << "Live off";
+    else if (muted_) b << "Live off (Live symbols)";
+    else if (closed) b << "Market closed";
+    else if (!feed_state_.isEmpty()) b << feed_state_;
     const auto t = view_->config().type;
     if (t == chart::ChartType::HeikinAshi || t == chart::ChartType::Renko || t == chart::ChartType::Kagi)
         b << chart::chart_type_name(t) + ": synthetic" + (t == chart::ChartType::Renko ? QString(" (box %1)").arg(format_price(view_->renko_box(), -1)) : QString());
@@ -940,6 +997,12 @@ void ChartWindow::apply_plan(const hub::PlanFeatures& f) {
         set_interval(Interval::D1);
         status_->setText("Intraday prices are not in your EODHD plan: showing daily bars");
     }
+    if (f.lacks(&hub::PlanFeatures::delayed_quotes)) {
+        live_btn_->setEnabled(false);
+        live_btn_->setToolTip("Live is not available: your EODHD plan includes no real-time or delayed quotes");
+    } else {
+        live_btn_->setEnabled(true);
+    }
 }
 
 void ChartWindow::go_to_time(Millis t) { view_->go_to_time(t); }
@@ -949,11 +1012,11 @@ void ChartWindow::set_theme(const chart::Theme& t) { view_->set_theme(t); }
 void ChartWindow::on_series(const SeriesKey& k, bool revised) {
     if (!series_open_ || !(k == open_key_)) return;
     auto snap = ctx_.history->snapshot(k);
-    view_->set_series(snap, true);
+    view_->set_series(shown(snap), true);
     if (snap && !snap->bars.isEmpty())
         view_->set_header(in_.code + "." + in_.exchange + "  " + in_.name,
                           currency_ == CurrencyMode::Base ? ctx_.fx->base_currency() + " (converted)" : in_.currency, iv_,
-                          in_.exchange == "FOREX" ? 5 : auto_decimals(snap->bars.back().c));
+                          in_.exchange == "FOREX" ? 5 : auto_decimals(last_real(snap->bars) ? last_real(snap->bars)->c : 1.0));
     if (revised) status_->setText("revised data received — indicators replayed");
     if (view_->config().type == chart::ChartType::Renko) attach_studies();  // keep the study bricks equal to the chart's
     check_triggers();
@@ -1514,7 +1577,7 @@ void ChartWindow::add_trigger(const QString& layer_id) {
         r.b.layer = plots.front().layer;
         r.b.plot = plots.front().plot;
     }
-    r.b.value = view_->display_bars().isEmpty() ? 0 : view_->display_bars().back().c;
+    r.b.value = last_real(view_->display_bars()) ? last_real(view_->display_bars())->c : 0;
     TriggerRuleDialog d(r, plots, alerts, this);
     if (d.exec() != QDialog::Accepted) return;
     chart::LayerItem it;
@@ -1893,7 +1956,8 @@ QJsonObject ChartWindow::state() const {
                        {"dirty", dirty_},
                        {"view", view_->view_state()},
                        {"link", link_},
-                       {"layers_panel", layers_btn_->isChecked()}};
+                       {"layers_panel", layers_btn_->isChecked()},
+                       {"live", live_on_}};
 }
 
 void ChartWindow::restore(const QJsonObject& o) {
@@ -1917,6 +1981,10 @@ void ChartWindow::restore(const QJsonObject& o) {
     currency_btn_->setText(currency_ == CurrencyMode::Base ? "Base " + ctx_.fx->base_currency() : "Actual");
     currency_btn_->blockSignals(false);
     set_link_group(o["link"].toInt());
+    live_on_ = o["live"].toBool(true);
+    live_btn_->blockSignals(true);
+    live_btn_->setChecked(live_on_);
+    live_btn_->blockSignals(false);
     detach_studies();
     if (o.contains("layers")) {
         load_layers_json(o["layers"].toArray());

@@ -139,6 +139,7 @@ public:
             b.flags |= NTF_BAR_VWAP_PRESENT;
         }
         if (ie.type == runtime::InputEventType::BarClose) b.flags |= NTF_BAR_CONFIRMED;
+        if (ie.bar.missing) b.flags |= NTF_BAR_MISSING;
         b.provider_sequence = ie.bar.provider_sequence;
         out_ = &out;
         auto err = blank_error();

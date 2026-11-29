@@ -165,6 +165,79 @@ void ChartView::rebuild_display() {
     }
 }
 
+QVector<ChartView::DataGap> ChartView::data_gaps() const {
+    QVector<DataGap> out;
+    for (int i = 0; i < bars_.size(); ++i) {
+        if (!is_placeholder(bars_[i])) continue;
+        const bool pending = bars_[i].status & kBarPending;
+        if (!out.isEmpty() && out.back().last == i - 1 && out.back().pending == pending) {
+            out.back().last = i;
+            out.back().to = bars_[i].t_end;
+            out.back().trading += bars_[i].t_end - bars_[i].t;
+        } else {
+            out.push_back({i, i, bars_[i].t, bars_[i].t_end, bars_[i].t_end - bars_[i].t, pending});
+        }
+    }
+    return out;
+}
+
+void ChartView::render_gaps(QPainter& p) {
+    if (panes_.isEmpty() || bars_.isEmpty()) return;
+    const auto [first, last] = visible_range();
+    const auto gaps = data_gaps();
+    if (gaps.isEmpty()) return;
+    const int top = panes_.front().plot.top(), bottom = panes_.back().plot.bottom();
+    QFont f = p.font();
+    f.setPointSizeF(std::max(7.0, f.pointSizeF() - 1));
+    p.save();
+    p.setFont(f);
+    const QFontMetrics fm(f);
+    const QRect plot_area(panes_.front().plot.left(), top, panes_.front().plot.width(), bottom - top);
+    p.setClipRect(plot_area);
+    for (const auto& g : gaps) {
+        if (g.last < first || g.first > last) continue;
+        // Missing data: grey hatching; not yet published: amber hatching.
+        const QColor c = g.pending ? QColor(255, 152, 0) : QColor(150, 150, 160);
+        const double x0 = x_of(g.first) - spacing_ / 2, x1 = x_of(g.last) + spacing_ / 2;
+        const QRectF band(x0, top, std::max(2.0, x1 - x0), bottom - top);
+        QColor fill = c;
+        fill.setAlpha(28);
+        p.fillRect(band, fill);
+        QColor hatch = c;
+        hatch.setAlpha(90);
+        p.fillRect(band, QBrush(hatch, Qt::BDiagPattern));
+        p.setPen(QPen(c, 1, Qt::DashLine));
+        p.drawLine(QPointF(x0, top), QPointF(x0, bottom));
+        p.drawLine(QPointF(x1, top), QPointF(x1, bottom));
+        const qint64 mins = g.trading / 60000;
+        const QString span = mins >= 2880 ? QString("%1 trading days").arg(mins / 1440)
+                             : mins >= 60 ? QString("%1 h %2 m").arg(mins / 60).arg(mins % 60, 2, 10, QChar('0'))
+                                          : QString("%1 min").arg(mins);
+        const QString text = (g.pending ? "Not yet published by EODHD: " : "No data from EODHD: ") + span;
+        // The label goes in the middle of the band's visible part, below the legends; a band too
+        // narrow for it has none (the header explains the slot under the crosshair).
+        const double vis0 = std::max(x0, double(plot_area.left())), vis1 = std::min(x1, double(plot_area.right()));
+        const double tw = fm.horizontalAdvance(text) + 8;
+        if (vis1 - vis0 >= tw + 8) {
+            const Pane& main = panes_.front();
+            QRectF r((vis0 + vis1 - tw) / 2, main.plot.center().y() - fm.height() / 2.0 - 1, tw, fm.height() + 2);
+            p.fillRect(r, QColor(theme_.bg.red(), theme_.bg.green(), theme_.bg.blue(), 225));
+            p.setPen(c);
+            p.drawText(r, Qt::AlignCenter, text);
+        }
+        push_log(QString("gap %1..%2 %3 minutes=%4").arg(g.first).arg(g.last).arg(g.pending ? "pending" : "missing").arg(mins));
+    }
+    p.restore();
+}
+
+void ChartView::render_extended_hours(QPainter& p, const Pane& pane) {
+    // Pre-market and after-hours bars get a shaded background, as in other commercial apps.
+    const auto [a, b] = visible_range();
+    QColor c = theme_.dark ? QColor(255, 255, 255, 10) : QColor(0, 0, 60, 14);
+    for (int i = std::max(0, a); i <= b && i < bars_.size(); ++i)
+        if (bars_[i].status & kBarExtended) p.fillRect(QRectF(x_of(i) - spacing_ / 2, pane.plot.top(), spacing_, pane.plot.height()), c);
+}
+
 void ChartView::set_config(const ChartConfig& c) {
     const bool rebuild = c.type != cfg_.type || c.renko_box != cfg_.renko_box || c.renko_atr != cfg_.renko_atr ||
                          c.renko_high_low != cfg_.renko_high_low || c.kagi_pct != cfg_.kagi_pct || c.kagi_amount != cfg_.kagi_amount;
@@ -394,6 +467,7 @@ void ChartView::compute_ranges() {
                 const bool line = cfg_.type == ChartType::Line || cfg_.type == ChartType::SteppedLine;
                 for (int i = a; i <= b && i < bars_.size(); ++i) {
                     const auto& x = bars_[i];
+                    if (is_placeholder(x)) continue;  // no prices
                     if (line) {
                         const double v = source_value(x);
                         lo = std::min(lo, v);
@@ -507,6 +581,7 @@ void ChartView::render(QPainter& p) {
         p.save();
         p.setClipRect(pane.plot);
         render_grid(p, pane);
+        if (pane.id == panes_.front().id) render_extended_hours(p, pane);
         // Fill items go under every indicator line of the pane, so they never cover a source line.
         bool fills_drawn = false;
         auto draw_fills = [&] {
@@ -552,6 +627,7 @@ void ChartView::render(QPainter& p) {
             p.drawLine(0, pane.plot.top() - 1, width(), pane.plot.top() - 1);
         }
     }
+    render_gaps(p);
     render_x_axis(p);
 }
 
@@ -681,6 +757,7 @@ void ChartView::render_chart_layer(QPainter& p, const Pane& pane, const LayerSta
         };
         for (int i = a; i <= b; ++i) {
             const auto& x = bars_[i];
+            if (is_placeholder(x)) continue;
             const int c = int(x_of(i));
             if (c != col) {
                 flush();
@@ -709,6 +786,10 @@ void ChartView::render_chart_layer(QPainter& p, const Pane& pane, const LayerSta
             bool started = false;
             double prev_y = 0;
             for (int i = a; i <= b; ++i) {
+                if (is_placeholder(bars_[i])) {
+                    started = false;  // the line breaks across a slot without data
+                    continue;
+                }
                 const double x = x_of(i), y = y_of(pane, source_value(bars_[i]));
                 if (!started) {
                     path.moveTo(x, y);
@@ -741,9 +822,14 @@ void ChartView::render_chart_layer(QPainter& p, const Pane& pane, const LayerSta
         default: {
             for (int i = a; i <= b; ++i) {
                 const auto& x = bars_[i];
+                if (is_placeholder(x)) continue;  // drawn as a band by render_gaps()
                 const double cx = x_of(i);
                 bool up = x.c >= x.o;
-                if (cfg_.type == ChartType::HollowCandles && i > 0) up = x.c >= bars_[i - 1].c;
+                if (cfg_.type == ChartType::HollowCandles && i > 0) {
+                    int k = i - 1;
+                    while (k > 0 && is_placeholder(bars_[k])) --k;
+                    if (!is_placeholder(bars_[k])) up = x.c >= bars_[k].c;
+                }
                 const QColor body = up ? cfg_.up : cfg_.down;
                 const QColor wick = up ? cfg_.wick_up : cfg_.wick_down;
                 const double yo = y_of(pane, x.o), yc = y_of(pane, x.c), yh = y_of(pane, x.h), yl = y_of(pane, x.l);
@@ -774,22 +860,23 @@ void ChartView::render_chart_layer(QPainter& p, const Pane& pane, const LayerSta
                 const QRectF r(cx - bw / 2, std::min(yo, yc), bw, std::max(1.0, std::fabs(yc - yo)));
                 const bool hollow = cfg_.type == ChartType::HollowCandles && x.c > x.o;
                 p.setPen(QPen(up ? cfg_.border_up : cfg_.border_down, 1));
-                p.setBrush(hollow ? QBrush(Qt::NoBrush) : QBrush(body));
+                // Built from only part of the data: hatched, so it is never taken for a complete bar.
+                p.setBrush(hollow ? QBrush(Qt::NoBrush) : (x.status & kBarIncomplete) ? QBrush(body, Qt::Dense4Pattern) : QBrush(body));
                 p.drawRect(r);
             }
         }
     }
     // Last-price and previous-close lines.
-    if (cfg_.last_price_line && !bars_.isEmpty()) {
-        const auto& last = bars_.back();
+    if (cfg_.last_price_line && last_real(bars_)) {
+        const auto& last = *last_real(bars_);
         const QColor c = last.c >= last.o ? cfg_.up : cfg_.down;
         p.setPen(QPen(c, 1, Qt::DotLine));
         const double y = y_of(pane, last.c);
         p.drawLine(QPointF(pane.plot.left(), y), QPointF(pane.plot.right(), y));
     }
-    if (cfg_.prev_close_line && bars_.size() >= 2) {
+    if (cfg_.prev_close_line && last_real(bars_, 1)) {
         p.setPen(QPen(theme_.crosshair, 1, Qt::DashLine));
-        const double y = y_of(pane, bars_[bars_.size() - 2].c);
+        const double y = y_of(pane, last_real(bars_, 1)->c);
         p.drawLine(QPointF(pane.plot.left(), y), QPointF(pane.plot.right(), y));
     }
 }
@@ -813,7 +900,7 @@ void ChartView::render_volume_layer(QPainter& p, const Pane& pane, const LayerSt
         QColor c = x.c >= x.o ? cfg_.up : cfg_.down;
         c.setAlpha(140);
         const QRectF r(x_of(i) - w / 2, vy(x.v), w, band.bottom() - vy(x.v));
-        if (x.status == 1) {
+        if (is_provisional(x)) {
             p.fillRect(r, QBrush(c, Qt::BDiagPattern));  // provisional (partial volume until finalised)
             p.setPen(QPen(c, 1));
             p.setBrush(Qt::NoBrush);
@@ -1027,7 +1114,7 @@ void ChartView::render_indicator_layer(QPainter& p, const Pane& pane, const Laye
             case tc::PlotStyle::Characters: {
                 const QString shape = QString::fromStdString(std::string(tc::to_string(pd.shape)));
                 for (int i = a; i <= last; ++i) {
-                    if (!std::isfinite(vals[i]) || i >= bars_.size()) continue;
+                    if (!std::isfinite(vals[i]) || i >= bars_.size() || is_placeholder(bars_[i])) continue;
                     double y;
                     switch (pd.location) {
                         case tc::Location::AboveBar: y = y_of(pane, bars_[i].h) - 10; break;
@@ -1238,6 +1325,7 @@ void ChartView::render_trigger_layer(QPainter& p, const Pane& pane, const LayerS
         if (!marks[i]) continue;
         ++count;
         const auto& bar = bars_[i];
+        if (is_placeholder(bar)) continue;
         double y = r.position == "above" ? y_of(pane, bar.h) - 12 : r.position == "price" ? y_of(pane, bar.c) : y_of(pane, bar.l) + 12;
         draw_marker(p, r.marker, QPointF(x_of(i), y), std::max(4.0, std::min(8.0, spacing_ * 0.5)), r.color);
         if (r.label && spacing_ >= 6) {
@@ -1425,8 +1513,8 @@ void ChartView::render_y_axis(QPainter& p, const Pane& pane) {
             p.drawText(QRectF(pane.axis.left() + 4, y - 8, axis_w_ - 6, 16), Qt::AlignLeft | Qt::AlignVCenter, label);
         }
     }
-    if (pane.id == 0 && !bars_.isEmpty() && cfg_.last_price_line && chart_visible()) {  // part of the chart layer
-        const auto& last = bars_.back();
+    if (pane.id == 0 && last_real(bars_) && cfg_.last_price_line && chart_visible()) {  // part of the chart layer
+        const auto& last = *last_real(bars_);
         const double y = y_of(pane, last.c);
         const QColor c = last.c >= last.o ? cfg_.up : cfg_.down;
         p.fillRect(QRectF(pane.axis.left(), y - 9, axis_w_, 18), c);
@@ -1506,14 +1594,27 @@ void ChartView::render_overlay(QPainter& p) {
     p.drawText(QPointF(8, y), head);
     int hx = 8 + QFontMetrics(bold).horizontalAdvance(head) + 10;
     p.setFont(font());
-    if (idx >= 0 && idx < bars_.size()) {
+    if (idx >= 0 && idx < bars_.size() && is_placeholder(bars_[idx])) {
+        const auto& b = bars_[idx];
+        p.setPen(b.status & kBarPending ? QColor(255, 152, 0) : QColor(150, 150, 160));
+        p.drawText(QPointF(hx, y), b.status & kBarPending
+                                       ? "No data yet: EODHD publishes intraday history 2-3 hours after the close"
+                                       : "No data from EODHD for this slot, though the market was open");
+    } else if (idx >= 0 && idx < bars_.size()) {
         const auto& b = bars_[idx];
         const QColor c = b.c >= b.o ? cfg_.up : cfg_.down;
         p.setPen(c);
         QString ohlc = QString("O %1  H %2  L %3  C %4").arg(format_price(b.o, decimals_), format_price(b.h, decimals_),
                                                                format_price(b.l, decimals_), format_price(b.c, decimals_));
         if (std::isfinite(b.v)) ohlc += QString("  V %1").arg(QLocale::c().toString(b.v, 'f', 0));
-        if (b.status == 1) ohlc += "  (provisional)";
+        // Bars built from the live feed: the stream carries only part of the market's trades, so
+        // their volume is not comparable with EODHD's history bars.
+        const bool live_bar = series_ && time_axis_ && !series_->tail.isEmpty() && idx >= series_->count() - series_->tail.size();
+        if (live_bar) ohlc += "  (live: stream volume)";
+        else if (is_provisional(b)) ohlc += "  (provisional)";
+        if (b.status & kBarAuction) ohlc += "  (closing auction)";
+        if (b.status & kBarExtended) ohlc += "  (extended hours)";
+        if (b.status & kBarIncomplete) ohlc += "  (incomplete: part of its data is missing)";
         p.drawText(QPointF(hx, y), ohlc);
     }
     int bx = width() - axis_w_ - 8;
@@ -1536,6 +1637,14 @@ void ChartView::render_overlay(QPainter& p) {
     legend_rows_.clear();
     QHash<int, int> pane_y;
     const QFontMetrics fm(font());
+    // Indicators computed with incomplete data say so (design §6.4): slots without data or bars built
+    // from part of their data in view, or in the 200 bars before it that indicator windows reach into.
+    int holes_in_reach = 0;
+    {
+        const auto [va, vb] = visible_range();
+        for (int i = std::max(0, va - 200); i <= vb && i < bars_.size(); ++i)
+            if (is_placeholder(bars_[i]) || (bars_[i].status & kBarIncomplete)) ++holes_in_reach;
+    }
     for (const auto& l : layers_) {
         if (l.kind != LayerKind::Indicator || !lookup_ || is_fill(l)) continue;
         const Pane* pn = pane(l.pane);
@@ -1581,6 +1690,11 @@ void ChartView::render_overlay(QPainter& p) {
         else if (!sv.notices.isEmpty()) tail = "  ⚠ " + sv.notices.back();
         else if (sv.running && (!sv.model || sv.model->plots.empty()) && sv.desc && !sv.desc->plots.empty()) tail = "  …";
         if (!tail.isEmpty()) put(tail, base);
+        if (holes_in_reach > 0 && l.visible && sv.error.isEmpty() && !sv.suspended) {
+            put(QString("  ⚠ incomplete data (%1 bar%2 without full data)").arg(holes_in_reach).arg(holes_in_reach == 1 ? "" : "s"),
+                QColor(255, 152, 0));
+            push_log(QString("legend %1 incomplete %2").arg(l.id).arg(holes_in_reach));
+        }
         LegendRow row;
         row.item = l.id;
         row.text = QRect(4, ly - fm.ascent() - 1, text_right - 4 + 4, fm.height() + 2);
@@ -1744,7 +1858,7 @@ Anchor ChartView::anchor_at(const QPoint& pt, bool snap) const {
         // close while the chart layer is shown, and the values of visible indicator lines and
         // levels at that bar. Hidden layers and hidden plots are never snapped to.
         QVector<double> targets;
-        if (chart_visible()) {
+        if (chart_visible() && !is_placeholder(bars_[i])) {
             const auto& b = bars_[i];
             targets << b.o << b.h << b.l << b.c;
         }

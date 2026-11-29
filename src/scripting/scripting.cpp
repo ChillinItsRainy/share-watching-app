@@ -282,13 +282,23 @@ QString BuildService::source_hash(const ScriptInfo& s) const {
         QFile file(f);
         if (file.open(QIODevice::ReadOnly)) h.addData(file.readAll());
     }
-    QFile targets(sdk_ + "/lib/cmake/TradingFramework/TradingFrameworkTargets.cmake");
-    if (targets.open(QIODevice::ReadOnly)) {
-        static const QRegularExpression lib(R"(IMPORTED_LOCATION(?:_[A-Z]+)?\s+"([^"]+))");
-        auto m = lib.match(QString::fromUtf8(targets.readAll()));
-        if (m.hasMatch()) {
-            QFileInfo fi(m.captured(1));
-            h.addData(QByteArray::number(fi.size()) + QByteArray::number(fi.lastModified().toMSecsSinceEpoch()));
+    // Every SDK header and library file: a framework change (for example a new bar flag in the
+    // plugin interface) rebuilds every script. The CMake files name the library relative to the SDK
+    // (${_IMPORT_PREFIX}), so the files are read here directly.
+    for (const QString& sub : {QString("/include"), QString("/lib")}) {
+        QStringList files;
+        QDirIterator it(sdk_ + sub, QDir::Files, QDirIterator::Subdirectories);
+        while (it.hasNext()) files << it.next();
+        files.sort();
+        for (const QString& f : files) {
+            h.addData(f.mid(sdk_.size()).toUtf8());
+            if (sub == "/include") {
+                QFile file(f);
+                if (file.open(QIODevice::ReadOnly)) h.addData(file.readAll());
+            } else {
+                const QFileInfo fi(f);
+                h.addData(QByteArray::number(fi.size()) + QByteArray::number(fi.lastModified().toMSecsSinceEpoch()));
+            }
         }
     }
     h.addData(tc_.cxx.toUtf8());

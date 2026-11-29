@@ -380,6 +380,7 @@ std::int32_t NTF_CALL on_event(ntf_study_handle* h, const ntf_event_v1* ev, ntf_
         if (b.flags & NTF_BAR_TRADE_COUNT_PRESENT) ie.bar.trade_count = Value<std::uint64_t>::of(b.trade_count);
         if (b.flags & NTF_BAR_VWAP_PRESENT) ie.bar.vwap = Value<double>::of(b.vwap);
         ie.bar.confirmed = confirmed_flag;
+        ie.bar.missing = (b.flags & NTF_BAR_MISSING) != 0;
         ie.bar.provider_sequence = b.provider_sequence;
         AbiSink sink(h);
         auto r = h->runner->on_event(ie, sink);

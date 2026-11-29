@@ -10,6 +10,7 @@
 #include <QtConcurrent/QtConcurrentRun>
 
 #include <algorithm>
+#include <iterator>
 #include <cmath>
 
 #include "store/stores.hpp"
@@ -26,8 +27,28 @@ BarRec merge(BarRec a, const BarRec& b) {
     a.l = std::min(a.l, b.l);
     a.c = b.c;
     if (std::isfinite(b.v)) a.v = (std::isfinite(a.v) ? a.v : 0) + b.v;
-    a.status = std::max(a.status, b.status);
+    a.status |= b.status;
     return a;
+}
+
+constexpr qint64 kAuctionMs = 10 * 60000;  // closing auctions are stamped up to 10 minutes after the close
+
+std::int64_t civil_day(const QDate& d) { return trading::time::days_from_civil(d.year(), unsigned(d.month()), unsigned(d.day())); }
+
+QDate date_of_day(std::int64_t day) {
+    int y;
+    unsigned m, d;
+    trading::time::civil_from_days(day, y, m, d);
+    return QDate(y, int(m), int(d));
+}
+
+// The same sessions on every working day: no holidays or early closes.
+trading::time::SessionCalendar without_holidays(const trading::time::SessionCalendar& c) {
+    if (!c.valid()) return c;
+    auto spec = c.spec();
+    spec.closed_days.clear();
+    spec.early_closes.clear();
+    return c.with_spec(std::move(spec));
 }
 }  // namespace
 
@@ -195,6 +216,79 @@ SourceInterval choose_source(Interval iv, qint64 range_days, bool intraday_avail
     return s;
 }
 
+// ---------------------------------------------------------------- trading-hours classification (design §6.4)
+QVector<BarRec> classify_session(const QVector<BarRec>& src, const trading::time::SessionCalendar& chosen,
+                                 const trading::time::SessionCalendar& regular, const trading::time::SessionCalendar& full,
+                                 int* outside) {
+    QVector<BarRec> out;
+    out.reserve(src.size());
+    // Bars on a listed holiday, or after a listed early close, at normal hours are kept: real data
+    // outweighs the calendar.
+    const auto chosen_any_day = without_holidays(chosen);
+    const auto regular_any_day = without_holidays(regular);
+    for (BarRec b : src) {
+        if (chosen_any_day.instance_at(b.t)) {
+            if (regular_any_day.valid() && !regular_any_day.instance_at(b.t)) b.status |= kBarExtended;
+            out.push_back(b);
+            continue;
+        }
+        if (regular.valid()) {
+            const auto r = regular.instance_at(b.t - kAuctionMs);
+            if (r && b.t >= r->end && b.t < r->end + kAuctionMs) {
+                b.status |= kBarAuction;
+                out.push_back(b);
+                continue;
+            }
+        }
+        // Not in the chosen session: pre-market in a regular-hours chart is left out quietly; data
+        // outside every trading session (forex quotes on a Saturday) is counted for the notice.
+        if (outside && (!full.valid() || !full.instance_at(b.t))) ++*outside;
+    }
+    return out;
+}
+
+QVector<Range> expected_slots(const trading::time::SessionCalendar& grid, const trading::time::SessionCalendar& open, qint64 len,
+                              bool clock_aligned, Millis from, Millis to) {
+    QVector<Range> out;
+    if (!grid.valid() || !open.valid() || to <= from || len <= 0) return out;
+    const auto* zone = grid.zone();
+    auto inst = grid.instance_at(from);
+    if (!inst) inst = grid.next_start_at_or_after(from);
+    Millis last_end = std::numeric_limits<Millis>::min();
+    for (int guard = 0; inst && inst->start < to && guard < 200000; ++guard) {
+        Millis s0 = inst->start;
+        if (clock_aligned) {
+            const std::int64_t local = zone ? zone->utc_to_local(inst->start) : inst->start;
+            s0 = trading::time::floor_div(local, len) * len - (local - inst->start);
+        }
+        for (Millis s = s0; s < inst->end && s < to; s += len) {
+            const Millis e = clock_aligned ? s + len : std::min(s + len, inst->end);
+            if (e <= from || s < last_end) continue;
+            if (trading_time_between(open, s, e) <= 0) continue;
+            out.push_back({s, e});
+            last_end = e;
+        }
+        inst = grid.next_start_at_or_after(inst->end);
+    }
+    return out;
+}
+
+Millis trading_time_between(const trading::time::SessionCalendar& cal, Millis from, Millis to) {
+    if (!cal.valid() || to <= from) return 0;
+    Millis total = 0, t = from;
+    for (int guard = 0; t < to && guard < 2000; ++guard) {  // at most ~2000 session segments
+        if (const auto inst = cal.instance_at(t)) {
+            total += std::min<Millis>(inst->end, to) - t;
+            t = inst->end;
+        } else if (const auto next = cal.next_start_at_or_after(t); next && next->start < to) {
+            t = next->start;
+        } else {
+            break;
+        }
+    }
+    return total;
+}
+
 qint64 default_lookback_days(Interval iv) {
     switch (iv) {
         case Interval::M1:
@@ -234,6 +328,12 @@ void HistoryService::set_converter(Converter c, LiveRate r) {
 }
 
 trading::data::Bar HistoryService::to_ntf(const BarRec& b, bool confirmed) {
+    if (is_placeholder(b)) {
+        // A slot of trading time without data goes to indicators as a missing bar (design §6.4).
+        auto m = trading::data::Bar::missing_slot(b.t, b.t_end > b.t ? b.t_end : b.t + 60000);
+        m.confirmed = confirmed;
+        return m;
+    }
     trading::data::Bar n;
     n.time_open = b.t;
     n.time_close = b.t_end > b.t ? b.t_end : b.t + 60000;
@@ -308,6 +408,17 @@ void HistoryService::extend_back(const SeriesKey& key) {
 
 void HistoryService::reload(const SeriesKey& key) { schedule_load(key, 1); }
 
+void HistoryService::reload_exchange(const QString& exchange) {
+    QVector<SeriesKey> keys;
+    {
+        std::lock_guard lock(m_);
+        for (const auto& e : entries_)
+            if (e.refs > 0) keys.push_back(e.key);
+    }
+    for (const auto& k : keys)
+        if (auto in = master_.by_id(k.instrument); in && in->exchange.compare(exchange, Qt::CaseInsensitive) == 0) schedule_load(k, 1);
+}
+
 void HistoryService::schedule_load(const SeriesKey& key, int priority) {
     {
         std::lock_guard lock(m_);
@@ -339,7 +450,8 @@ void HistoryService::publish_snapshot(const SeriesKey& key, BarSeriesPtr s, bool
         it->live_merge_last = false;
         it->bucket_minutes.clear();
         it->bucket_base_valid = false;
-        it->history_cutoff = s && !s->bars.isEmpty() ? s->bars.back().t_end : 0;
+        const BarRec* lr = s ? last_real(s->bars) : nullptr;
+        it->history_cutoff = lr ? lr->t_end : 0;
     }
     QPointer<HistoryService> self(this);
     QMetaObject::invokeMethod(this, [self, key, revised] {
@@ -370,40 +482,95 @@ BarSeriesPtr HistoryService::build(const SeriesKey& key, Millis from, const Inst
     s->fx = key.fx;
     s->synthetic = in.synthetic;
     s->revision = revision_++;
-    const qint64 range_days = std::max<qint64>(1, (now_ms() - from) / kDay);
+    const Millis now = now_ms();
+    const qint64 range_days = std::max<qint64>(1, (now - from) / kDay);
     bool clock = false;
     QString notice;
+    auto add_notice = [&](const QString& n) { notice = notice.isEmpty() ? n : notice + "; " + n; };
+    const bool intraday = interval_intraday(key.interval);
     const SourceInterval src = choose_source(key.interval, range_days, intraday_available_, clock, notice,
-                                             interval_intraday(key.interval) ? unavailable_sources(in) : 0);
+                                             intraday ? unavailable_sources(in) : 0);
     s->source = source_name(src);
     s->clock_aligned = clock;
     // Read a little earlier than `from` so the first aggregated bucket is complete.
     QVector<BarRec> bars = store_.read_bars(in.id, src, from - kDay, std::numeric_limits<Millis>::max());
     const auto sess = cal_.sessions(in.exchange);
     const auto zone = cal_.zone(sess.timezone);
-    if (interval_intraday(key.interval)) {
-        const auto cal = cal_.calendar(in.exchange, key.session);
+    // Trading hours (design §6.4): `grid` places the chart's buckets (bars keep their UTC days for
+    // forex); `open` is when the market actually trades, invalid where the hours are not known.
+    // Extended hours exist only in EODHD's 1-minute data: other sources are judged by the regular session.
+    const SessionMode hours_mode = key.session == SessionMode::Extended && (src == SourceInterval::M1 || !intraday) ? SessionMode::Extended
+                                                                                                                   : SessionMode::Regular;
+    if (intraday && key.session == SessionMode::Extended && src != SourceInterval::M1 && src != SourceInterval::D1 &&
+        !(sess.extended == sess.regular))
+        add_notice("Extended hours are only in EODHD's 1-minute data (last 120 days); these bars are regular hours");
+    const auto grid = cal_.calendar(in.exchange, key.session);
+    const auto open = in.synthetic ? trading::time::SessionCalendar() : cal_.open_calendar(in.exchange, hours_mode);
+    const auto regular = in.synthetic ? trading::time::SessionCalendar() : cal_.open_calendar(in.exchange, SessionMode::Regular);
+    const auto full = in.synthetic ? trading::time::SessionCalendar() : cal_.open_calendar(in.exchange, SessionMode::Extended);
+    QVector<Millis> source_times;  // source bars and no-trade rows, for completeness checks
+    const bool track_sources = intraday && open.valid() && (src == SourceInterval::M5 || src == SourceInterval::H1);
+    QVector<Millis> no_trade;
+    if (open.valid() && src != SourceInterval::D1) no_trade = store_.read_no_trade(in.id, src, from - kDay, std::numeric_limits<Millis>::max());
+    if (intraday) {
         const int minutes = interval_minutes(key.interval);
+        if (src != SourceInterval::D1) {
+            bars = open.valid() ? classify_session(bars, open, regular, full, &s->outside_hours) : filter_session(bars, grid);
+            if (track_sources) {
+                for (const auto& b : bars) source_times.push_back(b.t);
+                source_times += no_trade;
+                std::sort(source_times.begin(), source_times.end());
+            }
+        }
+        // A closing auction joins the session's last bar when bars are aggregated.
+        auto fold_auctions = [&](QVector<BarRec> v) {
+            for (auto& b : v)
+                if (b.status & kBarAuction)
+                    if (const auto r = grid.instance_at(b.t - kAuctionMs); r && b.t >= r->end) b.t = r->end - 1;
+            return v;
+        };
         if (src == SourceInterval::D1) {
             // Fallback: no intraday prices for this symbol, so the chart shows daily bars as they are.
         } else if (source_minutes(src) > minutes) {
             // Fallback: coarser bars than the chart's interval, shown as they are (never split up).
-            if (src != SourceInterval::H1) bars = filter_session(bars, cal);
         } else if (src == SourceInterval::H1) {
-            bars = minutes == 60 ? bars : aggregate_intraday(bars, minutes, cal, true, zone.get());
+            bars = minutes == 60 ? bars : aggregate_intraday(fold_auctions(bars), minutes, grid, true, zone.get());
+        } else if (minutes != source_minutes(src)) {
+            bars = aggregate_intraday(fold_auctions(bars), minutes, grid, false, zone.get());
         } else {
-            bars = filter_session(bars, cal);
-            if (minutes != source_minutes(src)) bars = aggregate_intraday(bars, minutes, cal, false, zone.get());
-            else
-                for (auto& b : bars) {
-                    if (auto inst = cal.instance_at(b.t)) b.t_end = std::min(b.t_end, inst->end);
-                }
+            for (auto& b : bars)
+                if (auto inst = grid.instance_at(b.t)) b.t_end = std::min(b.t_end, inst->end);
+        }
+        // Bars built from fewer source bars than the market was open for (5-minute and hourly
+        // sources only: EODHD sends an empty row for a slot without trades, so a slot with no row is
+        // known to be missing).
+        if (track_sources && minutes > source_minutes(src)) {
+            const qint64 slen = qint64(source_minutes(src)) * 60000;
+            for (auto& b : bars) {
+                const qint64 expected = (trading_time_between(open, b.t, b.t_end) + slen - 1) / slen;
+                const auto lo = std::lower_bound(source_times.begin(), source_times.end(), b.t);
+                const auto hi = std::lower_bound(source_times.begin(), source_times.end(), b.t_end);
+                if (expected > 0 && hi - lo < expected) b.status |= kBarIncomplete;
+            }
         }
     } else if (key.interval == Interval::W1 || key.interval == Interval::MN1) {
         bars = aggregate_calendar(bars, key.interval == Interval::W1, zone.get());
+    } else if (open.valid()) {
+        // Daily bars on a weekend day the market does not trade (e.g. forex) are not shown.
+        const auto weekly = open.spec().day_mask;
+        QVector<BarRec> kept;
+        kept.reserve(bars.size());
+        for (const auto& b : bars) {
+            const QDate d = cal_.trading_date(in.exchange, b.t);
+            if (weekly & (1u << (d.dayOfWeek() - 1))) kept.push_back(b);
+            else ++s->outside_hours;
+        }
+        bars = std::move(kept);
     }
+    if (s->outside_hours > 0)
+        add_notice(QString("%1 bar%2 from EODHD outside trading hours not shown").arg(s->outside_hours).arg(s->outside_hours == 1 ? "" : "s"));
     if (key.adjust != AdjustMode::Raw) {
-        if (key.adjust == AdjustMode::SplitDividend && !interval_intraday(key.interval)) {
+        if (key.adjust == AdjustMode::SplitDividend && !intraday) {
             apply_dividend_adjustment(bars);
         } else {
             QVector<QPair<Millis, double>> sp;
@@ -416,12 +583,99 @@ BarSeriesPtr HistoryService::build(const SeriesKey& key, Millis from, const Inst
     }
     if (!key.fx.isEmpty() && converter_) {
         QString n;
-        if (!converter_(in, key.fx, interval_intraday(key.interval), bars, n) && !n.isEmpty())
-            notice = notice.isEmpty() ? n : notice + "; " + n;
+        if (!converter_(in, key.fx, intraday, bars, n) && !n.isEmpty()) add_notice(n);
     }
     // Trim to the requested range (keep the bucket containing `from`).
     auto first = std::lower_bound(bars.begin(), bars.end(), from, [](const BarRec& b, Millis t) { return b.t_end <= t; });
     if (first != bars.begin()) bars.erase(bars.begin(), first);
+    // Every slot of trading time gets its place (design §6.4): a slot with no bar is a placeholder
+    // with no prices, marked missing (EODHD has no data for it) or pending (EODHD has not published
+    // it yet), unless EODHD said nothing traded then (an empty row: compressed, like a closure).
+    if (open.valid() && !bars.isEmpty() && key.interval != Interval::W1 && key.interval != Interval::MN1) {
+        const SourceInterval slot_src = intraday ? src : SourceInterval::D1;
+        Millis final_end = 0;  // EODHD's data up to here is final; after it, gaps may still be filled
+        for (const auto& c : store_.coverage(in.id, slot_src))
+            if (c.status == 0) final_end = std::max(final_end, c.to);
+        QVector<Range> slots;
+        const bool daily_slots = !intraday || src == SourceInterval::D1;
+        qint64 slot_len = kDay;
+        if (daily_slots) {
+            // One slot per trading day, timed like EODHD's daily bars.
+            Millis t = bars.front().t;
+            auto inst = open.instance_at(t);
+            if (!inst) inst = open.next_start_at_or_after(t);
+            std::int64_t last_day = std::numeric_limits<std::int64_t>::min();
+            for (int guard = 0; inst && guard < 20000; ++guard) {
+                const auto next = open.next_start_at_or_after(inst->end);
+                const bool day_done = !next || next->trading_day != inst->trading_day;
+                if (day_done && inst->trading_day != last_day) {
+                    if (inst->end > now) break;  // today is not over
+                    last_day = inst->trading_day;
+                    const Millis bt = cal_.daily_bar_time(in.exchange, date_of_day(inst->trading_day));
+                    if (bt >= bars.front().t) slots.push_back({bt, bt + kDay});
+                }
+                inst = next;
+            }
+        } else {
+            const int minutes = interval_minutes(key.interval);
+            slot_len = qint64(std::max(minutes, source_minutes(src))) * 60000;
+            const bool clocked = src == SourceInterval::H1;
+            // Leave the newest two slots (at least 5 minutes) to the live feed and the next refresh.
+            const Millis limit = now - std::max<qint64>(2 * slot_len, 5 * 60000);
+            slots = expected_slots(grid, open, slot_len, clocked, bars.front().t, limit);
+            if (key.session == SessionMode::Extended && hours_mode == SessionMode::Regular) {
+                // Judged by the regular session: drop slots outside it.
+                QVector<Range> reg;
+                for (const auto& r : slots)
+                    if (trading_time_between(regular, r.from, r.to) > 0) reg.push_back(r);
+                slots = std::move(reg);
+            }
+        }
+        // Empty slots, in runs.
+        QVector<BarRec> holes;
+        int bi = 0;
+        QVector<Range> run;
+        auto flush = [&] {
+            if (run.isEmpty()) return;
+            qint64 run_ms = 0;
+            for (const auto& r : run) run_ms += r.to - r.from;
+            // EODHD sends no empty rows in 1-minute data, so a short run may just be a quiet market.
+            const bool quiet = intraday && src == SourceInterval::M1 && run_ms < 15LL * 60000;
+            if (!quiet)
+                for (const auto& r : run) {
+                    BarRec h;
+                    h.t = r.from;
+                    h.t_end = r.to;
+                    h.o = h.h = h.l = h.c = kNaN;
+                    h.status = r.to <= final_end ? kBarMissing : kBarPending;
+                    holes.push_back(h);
+                }
+            run.clear();
+        };
+        for (const auto& r : slots) {
+            while (bi < bars.size() && bars[bi].t < r.from) ++bi;
+            const bool filled = bi < bars.size() && bars[bi].t < r.to;
+            if (filled) {
+                flush();
+                continue;
+            }
+            const auto nt = std::lower_bound(no_trade.begin(), no_trade.end(), r.from);
+            if (nt != no_trade.end() && *nt < r.to) {
+                flush();  // nothing traded: compressed
+                continue;
+            }
+            run.push_back(r);
+        }
+        flush();
+        if (!holes.isEmpty()) {
+            for (const auto& h : holes) (h.status & kBarMissing ? s->missing_slots : s->pending_slots)++;
+            QVector<BarRec> merged;
+            merged.reserve(bars.size() + holes.size());
+            std::merge(bars.begin(), bars.end(), holes.begin(), holes.end(), std::back_inserter(merged),
+                       [](const BarRec& a, const BarRec& b) { return a.t < b.t; });
+            bars = std::move(merged);
+        }
+    }
     s->bars = std::move(bars);
     s->notice = notice;
     if (notice_out) *notice_out = notice;
@@ -468,6 +722,19 @@ void HistoryService::load(const SeriesKey& key, int priority) {
                 qWarning().noquote() << "Chart" << in.symbol() << key.str()
                                      << "- the store says this range was fetched but holds no bars; fetching it again";
                 store_.clear_coverage(in.id, src, cov.front().from, cov.back().to);
+            }
+        }
+        // 5-minute and hourly data stored before EODHD's empty rows were kept is fetched once more,
+        // so a quiet market is not mistaken for missing data.
+        if (src == SourceInterval::M5 || src == SourceInterval::H1) {
+            const QString flag = "ntrows:" + source_name(src) + ":" + in.symbol();
+            if (!store_.negative_has(flag)) {
+                store_.negative_put(flag, now + 3650 * kDay);
+                if (!store_.coverage(in.id, src).isEmpty() && store_.read_no_trade(in.id, src, 0, std::numeric_limits<Millis>::max()).isEmpty()) {
+                    qInfo().noquote() << "Chart" << in.symbol() << key.str() << "- fetching" << resolution_words(src)
+                                      << "history again to learn which slots had no trades";
+                    store_.clear_coverage(in.id, src, 0, std::numeric_limits<Millis>::max());
+                }
             }
         }
         QVector<Range> covered;
@@ -540,7 +807,8 @@ void HistoryService::load(const SeriesKey& key, int priority) {
     *pending = segments.size();
     auto no_m1 = std::make_shared<std::atomic<bool>>(false);  // an intraday request came back empty: fall back
     auto empty = std::make_shared<std::atomic<bool>>(true);   // every answer so far held no bars
-    const Millis shown_last = initial && !initial->bars.isEmpty() ? initial->bars.back().t : 0;
+    const BarRec* initial_last = initial ? last_real(initial->bars) : nullptr;
+    const Millis shown_last = initial_last ? initial_last->t : 0;
     for (const auto& seg : segments) {
         provider_->fetch(in, src, seg.from, seg.to, priority, [this, key, in, src, seg, pending, from, shown_last, priority, no_m1, empty](market::FetchResult r) {
             const Millis t_now = now_ms();
@@ -549,11 +817,23 @@ void HistoryService::load(const SeriesKey& key, int priority) {
             // so the range is asked for again on the next load.
             // An answer that could not be read (r.error with no bars) is a failure too.
             if (r.status == 200 && (r.error.isEmpty() || !r.bars.isEmpty())) {
+                // EODHD's empty rows (nothing traded) are kept apart from the bars.
+                QVector<Millis> quiet;
+                r.bars.erase(std::remove_if(r.bars.begin(), r.bars.end(),
+                                            [&](const BarRec& b) {
+                                                if (!(b.status & kBarNoTrade)) return false;
+                                                quiet.push_back(b.t);
+                                                return true;
+                                            }),
+                             r.bars.end());
                 qInfo().noquote() << "Chart" << in.symbol() << key.str() << "-" << r.bars.size() << "bars received"
+                                  << (quiet.isEmpty() ? QString() : QString("and %1 slots without trades").arg(quiet.size()))
                                   << (r.error.isEmpty() ? QString() : "(" + r.error + ")");
                 for (auto& b : r.bars)
-                    if (b.t_end > t_now - kFinaliseMs) b.status = 1;
+                    if (b.t_end > t_now - kFinaliseMs) b.status = kBarProvisional;
                 store_.write_bars(in.id, src, r.bars);
+                store_.write_no_trade(in.id, src, quiet);
+                if (!quiet.isEmpty()) *empty = false;  // EODHD has this resolution: the market was just quiet
                 const Millis end = std::min(seg.to, t_now);
                 const Millis final_end = std::min(end, t_now - kFinaliseMs);
                 if (final_end > seg.from) store_.add_coverage(in.id, src, seg.from, final_end, 0);
@@ -682,8 +962,8 @@ void HistoryService::on_live_bar(const hub::LiveBar& lb) {
             const QDate td = cal_.trading_date(in.exchange, m.t);
             start = cal_.daily_bar_time(in.exchange, td);
             end = start + kDay;
-            if (e.key.interval != Interval::D1 && !e.snap->bars.isEmpty()) {
-                const auto& lastb = e.snap->bars.back();
+            if (e.key.interval != Interval::D1 && last_real(e.snap->bars)) {
+                const auto& lastb = *last_real(e.snap->bars);
                 const qint64 span = e.key.interval == Interval::W1 ? 7 * kDay : 31 * kDay;
                 if (m.t >= lastb.t && m.t < lastb.t + span) start = lastb.t;
             }
@@ -699,7 +979,7 @@ void HistoryService::on_live_bar(const hub::LiveBar& lb) {
         mm.l *= fx;
         mm.c *= fx;
         mm.status = 1;
-        const BarRec* hist_last = e.snap->bars.isEmpty() ? nullptr : &e.snap->bars.back();
+        const BarRec* hist_last = last_real(e.snap->bars);
         std::vector<trading::data::DataEvent> evs;
         auto& lbs = e.live_bars;
         bool is_new = false;
@@ -750,6 +1030,11 @@ void HistoryService::on_live_bar(const hub::LiveBar& lb) {
         }
         evs.push_back({is_new ? trading::data::DataEventType::BarOpen : trading::data::DataEventType::BarUpdate, to_ntf(cur, false)});
         auto s = std::make_shared<BarSeries>(*e.snap);
+        // Placeholders the live feed has overtaken give way to the live bars.
+        while (!s->bars.isEmpty() && is_placeholder(s->bars.back()) && !lbs.isEmpty() && s->bars.back().t >= lbs.front().t) {
+            (s->bars.back().status & kBarMissing ? s->missing_slots : s->pending_slots)--;
+            s->bars.removeLast();
+        }
         s->tail = lbs;
         s->replace_last = e.live_merge_last;
         s->revision = revision_++;
@@ -878,9 +1163,8 @@ void QuoteService::refresh_from_daily(InstrumentId id) {
     auto it = w_.find(id);
     if (it == w_.end()) return;
     auto snap = history_.snapshot(it->second.daily);
-    if (!snap || snap->bars.isEmpty()) return;
-    const auto& bars = snap->bars;
-    const BarRec& last = bars.back();
+    if (!snap || !last_real(snap->bars)) return;
+    const BarRec& last = *last_real(snap->bars);
     auto& s = it->second.snap;
     s.open = last.o;
     s.session_open_time = last.t;
@@ -892,7 +1176,8 @@ void QuoteService::refresh_from_daily(InstrumentId id) {
     if (!std::isfinite(s.high) || last.h > s.high) s.high = last.h;
     if (!std::isfinite(s.low) || last.l < s.low) s.low = last.l;
     s.volume = last.v;
-    s.previous_close = bars.size() >= 2 ? bars[bars.size() - 2].c : kNaN;
+    const BarRec* prev = last_real(snap->bars, 1);
+    s.previous_close = prev ? prev->c : kNaN;
     publish(id);
 }
 
@@ -965,7 +1250,7 @@ QJsonArray LocalApi::intraday(const QString& symbol, const QString& interval, qi
         o["low"] = x.l;
         o["close"] = x.c;
         o["volume"] = std::isfinite(x.v) ? QJsonValue(x.v) : QJsonValue();
-        o["provisional"] = x.status == 1;
+        o["provisional"] = is_provisional(x);
         out.append(o);
     }
     return out;

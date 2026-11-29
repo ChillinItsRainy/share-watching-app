@@ -492,8 +492,18 @@ QVector<BarRec> parse_intraday(const QByteArray& body, SourceInterval iv, QStrin
         b.l = json_number(o["low"]);
         b.c = json_number(o["close"]);
         // A slot in which nothing traded comes with every price null (common for thinly traded
-        // shares): there is no bar, which is not an error.
-        if (o["open"].isNull() && o["high"].isNull() && o["low"].isNull() && o["close"].isNull()) continue;
+        // shares): not an error, and worth keeping. It tells a quiet market from missing data, so it
+        // is passed on as a no-trade entry without prices (design §6.4).
+        if (o["open"].isNull() && o["high"].isNull() && o["low"].isNull() && o["close"].isNull()) {
+            if (!std::isfinite(ts)) continue;
+            BarRec q;
+            q.t = static_cast<Millis>(ts) * 1000;
+            q.t_end = q.t + dur;
+            q.o = q.h = q.l = q.c = kNaN;
+            q.status = kBarNoTrade;
+            out.push_back(q);
+            continue;
+        }
         if (!std::isfinite(ts) || !std::isfinite(b.o) || !std::isfinite(b.h) || !std::isfinite(b.l) || !std::isfinite(b.c)) {
             ++rejected;
             continue;
@@ -679,6 +689,65 @@ void EodhdClient::exchange_details(const QString& exchange, std::function<void(E
         cb(h, o, {});
     };
     p_.submit(std::move(r));
+}
+
+QJsonObject EodhdClient::merge_exchange_calendar(const QJsonObject& v2, const QJsonObject& v1) {
+    QJsonObject out;
+    const bool have_v2 = v2.contains("TradingHours");
+    out["source"] = have_v2 ? "v2" : "v1";
+    out["Timezone"] = have_v2 && !v2["Timezone"].toString().isEmpty() ? v2["Timezone"] : v1["Timezone"];
+    const QJsonObject th = (have_v2 ? v2 : v1)["TradingHours"].toObject();
+    for (const char* k : {"Open", "Close", "WorkingDays", "PreMarketOpen", "PreMarketClose", "AfterHoursOpen", "AfterHoursClose",
+                          "LunchBreakStart", "LunchBreakEnd"})
+        if (th.contains(k)) out[k] = th[k];
+    QSet<QString> holidays;
+    QJsonObject early;
+    // v2: keyed by date, Type Official | Bank | EarlyClose (with an EarlyClose time).
+    const auto h2 = v2["ExchangeHolidays"].toObject();
+    for (auto it = h2.begin(); it != h2.end(); ++it) {
+        const auto o = it.value().toObject();
+        if (o["Type"].toString().compare("EarlyClose", Qt::CaseInsensitive) == 0) {
+            if (!o["EarlyClose"].toString().isEmpty()) early[it.key()] = o["EarlyClose"];
+        } else {
+            holidays.insert(it.key());
+        }
+    }
+    // v1: indexed objects with a Date; early closes in ExchangeEarlyCloseDays.
+    for (const auto& v : v1["ExchangeHolidays"].toObject()) holidays.insert(v.toObject()["Date"].toString());
+    for (const auto& v : v1["ExchangeEarlyCloseDays"].toObject()) {
+        const auto o = v.toObject();
+        if (!o["Date"].toString().isEmpty() && !early.contains(o["Date"].toString())) early[o["Date"].toString()] = o["EarlyClose"];
+    }
+    holidays.remove(QString());
+    QStringList hl(holidays.begin(), holidays.end());
+    hl.sort();
+    out["Holidays"] = QJsonArray::fromStringList(hl);
+    out["EarlyCloses"] = early;
+    return out;
+}
+
+void EodhdClient::exchange_calendar(const QString& exchange, const QDate& from, const QDate& to, std::function<void(QJsonObject, QString)> cb) {
+    ApiRequest r2;
+    r2.path = "v2/exchange-details/" + exchange;
+    r2.priority = Background;
+    r2.done = [this, exchange, from, to, cb](const HttpResponse& resp2) {
+        // v2 exists only for some exchanges (404 otherwise); v1 is always asked for its holiday history.
+        const QJsonObject v2 = resp2.status == 200 ? QJsonDocument::fromJson(resp2.body).object()["data"].toObject() : QJsonObject();
+        ApiRequest r1;
+        r1.path = "exchange-details/" + exchange;
+        r1.query = {{"from", from.toString(Qt::ISODate)}, {"to", to.toString(Qt::ISODate)}};
+        r1.priority = Background;
+        r1.done = [v2, cb](const HttpResponse& resp1) {
+            const QJsonObject v1 = resp1.status == 200 ? QJsonDocument::fromJson(resp1.body).object() : QJsonObject();
+            if (v1.isEmpty() && v2.isEmpty()) {
+                cb({}, QString("HTTP %1").arg(resp1.status));
+                return;
+            }
+            cb(merge_exchange_calendar(v2, v1), {});
+        };
+        p_.submit(std::move(r1));
+    };
+    p_.submit(std::move(r2));
 }
 
 void EodhdClient::splits(const QString& symbol, std::function<void(QVector<SplitDto>, QString)> cb) {

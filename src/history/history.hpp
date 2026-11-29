@@ -46,6 +46,8 @@ QVector<BarRec> aggregate_intraday(const QVector<BarRec>& src, int minutes, cons
 // ISO-week (Mon–Sun) or calendar-month aggregation of daily bars in exchange time.
 QVector<BarRec> aggregate_calendar(const QVector<BarRec>& daily, bool weekly, const trading::time::TimeZone* zone);
 QVector<BarRec> filter_session(const QVector<BarRec>& src, const trading::time::SessionCalendar& cal);
+// Trading time (ms) in [from, to) by the session calendar (0 while the market is closed).
+Millis trading_time_between(const trading::time::SessionCalendar& cal, Millis from, Millis to);
 void apply_splits(QVector<BarRec>& bars, const QVector<QPair<Millis, double>>& splits);  // (effective time, ratio)
 void apply_dividend_adjustment(QVector<BarRec>& bars);
 
@@ -87,6 +89,8 @@ public:
     void close(const SeriesKey& key);
     void extend_back(const SeriesKey& key);
     void reload(const SeriesKey& key);
+    // Rebuilds every open series of an exchange (its trading calendar changed).
+    void reload_exchange(const QString& exchange);
     // Synchronous read of a fully-built series from the store only (no network); worker threads.
     BarSeriesPtr build_now(const SeriesKey& key, Millis from);
 

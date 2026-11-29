@@ -29,8 +29,13 @@ struct Bar {
     Value<double> vwap;
     bool confirmed{true};
     std::uint64_t provider_sequence{0};
+    // A slot of trading time for which the provider has no data (NTF §5.1, §10.4 GapPolicy::Preserve):
+    // OHLC are NaN and volume is missing, so every price source is missing on this bar and indicators
+    // apply their missing-data policy (StrictWindow, SkipMissing, PauseAndEmitMissing; §9.3).
+    bool missing{false};
 
-    Result<void> validate() const;  // finite OHLC, low <= open/close <= high, time_close > time_open
+    Result<void> validate() const;  // finite OHLC, low <= open/close <= high, time_close > time_open (missing: times only)
+    static Bar missing_slot(Timestamp open, Timestamp close);
 };
 
 enum class SessionSelection : std::uint8_t { Regular, Extended };

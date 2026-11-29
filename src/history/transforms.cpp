@@ -10,11 +10,17 @@ QVector<BarRec> heikin_ashi(const QVector<BarRec>& bars) {
     QVector<BarRec> out;
     out.reserve(bars.size());
     double prev_o = 0, prev_c = 0;
+    bool first = true;
     for (int i = 0; i < bars.size(); ++i) {
         const auto& b = bars[i];
+        if (is_placeholder(b)) {
+            out.push_back(b);  // a slot without data keeps its place; the recurrence carries on after it
+            continue;
+        }
         BarRec h = b;
         h.c = (b.o + b.h + b.l + b.c) / 4.0;
-        h.o = i == 0 ? (b.o + b.c) / 2.0 : (prev_o + prev_c) / 2.0;
+        h.o = first ? (b.o + b.c) / 2.0 : (prev_o + prev_c) / 2.0;
+        first = false;
         h.h = std::max({b.h, h.o, h.c});
         h.l = std::min({b.l, h.o, h.c});
         prev_o = h.o;
@@ -42,7 +48,12 @@ double atr_of(const QVector<BarRec>& bars, int n) {
     return count >= n ? atr : kNaN;
 }
 
-QVector<BarRec> renko(const QVector<BarRec>& bars, const RenkoOptions& opt, double* box_used) {
+QVector<BarRec> renko(const QVector<BarRec>& with_holes, const RenkoOptions& opt, double* box_used) {
+    // Bricks have no time axis: slots without data are left out.
+    QVector<BarRec> bars;
+    bars.reserve(with_holes.size());
+    for (const auto& b : with_holes)
+        if (!is_placeholder(b)) bars.push_back(b);
     QVector<BarRec> out;
     if (bars.isEmpty()) return out;
     double box = opt.box;
@@ -102,7 +113,11 @@ QVector<BarRec> renko(const QVector<BarRec>& bars, const RenkoOptions& opt, doub
     return out;
 }
 
-QVector<BarRec> kagi(const QVector<BarRec>& bars, const KagiOptions& opt) {
+QVector<BarRec> kagi(const QVector<BarRec>& with_holes, const KagiOptions& opt) {
+    QVector<BarRec> bars;
+    bars.reserve(with_holes.size());
+    for (const auto& b : with_holes)
+        if (!is_placeholder(b)) bars.push_back(b);
     QVector<BarRec> out;
     if (bars.isEmpty()) return out;
     double start_px = bars.front().c;

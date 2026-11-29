@@ -468,6 +468,7 @@ Result<void> StudyRunner::on_event(const InputEvent& ev, chart::OutputSink& sink
         bs.is_historical = !is_rt;
         bs.is_confirmed = is_confirmed;
         bs.is_new_bar = is_new;
+        bs.is_missing = bar.missing;
         bs.is_last_confirmed_history = (flags & kEventLastHistoryBar) != 0;
         bs.is_latest_available_bar = is_rt || (flags & (kEventLastHistoryBar | kEventLastDatasetBar)) != 0;
         bs.is_first_realtime_bar = is_rt && !im.seen_realtime;

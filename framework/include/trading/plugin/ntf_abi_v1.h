@@ -89,6 +89,8 @@ typedef uint32_t ntf_input_event_type_v1;
 #define NTF_BAR_TRADE_COUNT_PRESENT (1u << 1)
 #define NTF_BAR_VWAP_PRESENT        (1u << 2)
 #define NTF_BAR_CONFIRMED           (1u << 3)
+/* A slot of trading time with no data: OHLC are NaN, every price source is missing (NTF section 5.1). */
+#define NTF_BAR_MISSING             (1u << 4)
 
 typedef struct ntf_bar_v1 {
     uint32_t struct_size;

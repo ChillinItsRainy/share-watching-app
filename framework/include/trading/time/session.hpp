@@ -25,8 +25,14 @@ struct SessionSpec {
     std::string zone{"UTC"};
     std::vector<SessionSegment> segments;
     std::uint8_t day_mask{0x1F};  // bit 0 = Monday ... bit 6 = Sunday
-
+    // Exceptions to the weekly pattern, as local civil day numbers (days since 1970-01-01):
+    // exchange holidays (no session) and early closes (every segment ends by that minute).
+    // Kept sorted. JSON: "holidays": ["2026-12-25", ...], "early_closes": [["2026-12-24", "1300"], ...].
+    std::vector<std::int64_t> closed_days;
+    std::vector<std::pair<std::int64_t, int>> early_closes;
     bool empty() const { return segments.empty(); }
+    bool is_closed_day(std::int64_t day) const;
+    int close_minute_on(std::int64_t day) const;  // the early close minute, or 1440 when none
     Result<void> validate() const;
     // {"segments": [["0930","1600"]], "days": ["Mon",...], "zone": "America/New_York"}
     static Result<SessionSpec> from_json(const Json& j);
@@ -50,6 +56,7 @@ public:
     bool valid() const noexcept { return zone_ != nullptr && !spec_.empty(); }
     const SessionSpec& spec() const noexcept { return spec_; }
     const TimeZone* zone() const noexcept { return zone_.get(); }
+    SessionCalendar with_spec(SessionSpec spec) const { return SessionCalendar(zone_, std::move(spec)); }
 
     // The session segment containing t (start <= t < end), if any.
     std::optional<SessionInstance> instance_at(Timestamp t) const;

@@ -51,6 +51,15 @@ TEST_CASE("SMA strict window", "[ta]") {
     check(v, {M, M, 2, 3, 4});
 }
 
+TEST_CASE("a missing bar: StrictWindow averages are missing until the window is clean; EMA pauses", "[ta][missing]") {
+    auto bars = ntf_test::closes({1, 2, 3, 4, 5, 6, 7});
+    bars[3] = data::Bar::missing_slot(bars[3].time_open, bars[3].time_close);  // a slot without data
+    check(run_probe(bars, [](StudyBuilder& b) { return b.ta().sma(b.market().close(), 3); }), {M, M, 2, M, M, M, 6});
+    // PauseAndEmitMissing (NTF §9.3): missing on the slot, then resumes from the retained state.
+    check(run_probe(bars, [](StudyBuilder& b) { return b.ta().ema(b.market().close(), 3); }), {M, M, 2, M, 3.5, 4.75, 5.875});
+    check(run_probe(bars, [](StudyBuilder& b) { return Result<Series<double>>(b.market().close()); }), {1, 2, 3, M, 5, 6, 7});
+}
+
 TEST_CASE("WMA weights oldest to newest", "[ta]") {
     auto v = run_probe(ntf_test::closes({1, 2, 3}), [](StudyBuilder& b) { return b.ta().wma(b.market().close(), 3); });
     check(v, {M, M, 14.0 / 6.0});

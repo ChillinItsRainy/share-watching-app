@@ -141,7 +141,26 @@ private:
     bool probe_done_{false}, user_done_{false};
 };
 
+// Fetches each exchange's trading calendar (hours, pre/after-hours, holidays, early closes) when the
+// market calendar first needs it, at most every 30 days, stores it with the exchange and rebuilds
+// the open charts of that exchange (design §6.4).
+class ExchangeDetailsLoader : public QObject {
+    Q_OBJECT
+public:
+    ExchangeDetailsLoader(eodhd::EodhdClient& client, store::MarketStore& store, market::MarketCalendar& calendar,
+                          history::HistoryService& history, QObject* parent = nullptr);
+    void fetch(const QString& exchange);
+
+private:
+    eodhd::EodhdClient& client_;
+    store::MarketStore& store_;
+    market::MarketCalendar& calendar_;
+    history::HistoryService& history_;
+};
+
 // Turns hub subscription demand into provider demand (design §4.4: subscriptions drive demand).
+// Symbols switched off in the Live symbols panel (hub::LiveMutedTopic) are left out: no stream slot,
+// no polling. Publishes hub::LiveSymbolsTopic, every symbol wanted live and who wants it.
 class LiveCoordinator : public QObject {
     Q_OBJECT
 public:
@@ -158,6 +177,9 @@ private:
     market::ILiveProvider* provider_;
     QHash<QString, int> demand_;  // kind|key -> best priority
     QSet<InstrumentId> tracked_;
+    QStringList muted_;               // LiveSymbol names switched off
+    QSet<InstrumentId> muted_ids_;    // instruments currently held back because they are switched off
+    hub::Subscription muted_sub_;
     QTimer debounce_;
 };
 

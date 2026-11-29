@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
+#include <algorithm>
 #include <cctype>
+#include <cstdio>
 
 #include "trading/time/session.hpp"
 
@@ -25,7 +27,31 @@ std::string fmt_hhmm(int minutes) {
     std::snprintf(b, sizeof b, "%02d%02d", minutes / 60, minutes % 60);
     return b;
 }
+
+Result<std::int64_t> parse_date(const std::string& s) {
+    int y = 0;
+    unsigned m = 0, d = 0;
+    if (s.size() != 10 || std::sscanf(s.c_str(), "%d-%u-%u", &y, &m, &d) != 3 || m < 1 || m > 12 || d < 1 || d > 31)
+        return Error(ErrorCode::InvalidConfiguration, "session date must be YYYY-MM-DD: '" + s + "'", "session");
+    return days_from_civil(y, m, d);
+}
+
+std::string fmt_date(std::int64_t day) {
+    int y = 0;
+    unsigned m = 0, d = 0;
+    civil_from_days(day, y, m, d);
+    char b[16];
+    std::snprintf(b, sizeof b, "%04d-%02u-%02u", y, m, d);
+    return b;
+}
 }  // namespace
+
+bool SessionSpec::is_closed_day(std::int64_t day) const { return std::binary_search(closed_days.begin(), closed_days.end(), day); }
+
+int SessionSpec::close_minute_on(std::int64_t day) const {
+    auto it = std::lower_bound(early_closes.begin(), early_closes.end(), std::pair<std::int64_t, int>{day, INT32_MIN});
+    return it != early_closes.end() && it->first == day ? it->second : 1440;
+}
 
 Result<void> SessionSpec::validate() const {
     int prev_end = -1;
@@ -67,6 +93,23 @@ Result<SessionSpec> SessionSpec::from_json(const Json& j) {
             s.segments.push_back({a, b});
         }
     }
+    if (j.contains("holidays"))
+        for (const auto& d : j["holidays"]) {
+            if (!d.is_string()) return Error(ErrorCode::InvalidConfiguration, "session holiday must be a date string", "session");
+            TRADING_TRY_ASSIGN(day, parse_date(d.get<std::string>()));
+            s.closed_days.push_back(day);
+        }
+    if (j.contains("early_closes"))
+        for (const auto& e : j["early_closes"]) {
+            if (!e.is_array() || e.size() != 2 || !e[0].is_string() || !e[1].is_string())
+                return Error(ErrorCode::InvalidConfiguration, "early close must be [date, HHMM]", "session");
+            TRADING_TRY_ASSIGN(day, parse_date(e[0].get<std::string>()));
+            TRADING_TRY_ASSIGN(minute, parse_hhmm(e[1].get<std::string>()));
+            s.early_closes.push_back({day, minute});
+        }
+    std::sort(s.closed_days.begin(), s.closed_days.end());
+    s.closed_days.erase(std::unique(s.closed_days.begin(), s.closed_days.end()), s.closed_days.end());
+    std::sort(s.early_closes.begin(), s.early_closes.end());
     TRADING_TRY(s.validate());
     return s;
 }
@@ -81,6 +124,16 @@ Json SessionSpec::to_json() const {
     for (int k = 0; k < 7; ++k)
         if (day_mask & (1u << k)) days.push_back(kDayNames[k]);
     j["days"] = days;
+    if (!closed_days.empty()) {
+        Json h = Json::array();
+        for (const auto d : closed_days) h.push_back(fmt_date(d));
+        j["holidays"] = h;
+    }
+    if (!early_closes.empty()) {
+        Json e = Json::array();
+        for (const auto& [d, m] : early_closes) e.push_back(Json::array({fmt_date(d), fmt_hhmm(m)}));
+        j["early_closes"] = e;
+    }
     return j;
 }
 
@@ -102,10 +155,13 @@ std::int64_t SessionCalendar::local_day(Timestamp t) const {
 
 std::optional<SessionInstance> SessionCalendar::make(std::int64_t day, int seg) const {
     if (!(spec_.day_mask & (1u << weekday_from_days(day)))) return std::nullopt;
+    if (spec_.is_closed_day(day)) return std::nullopt;  // exchange holiday
     const auto& s = spec_.segments[static_cast<std::size_t>(seg)];
+    const int end_minute = std::min(s.end_minute, spec_.close_minute_on(day));  // early close
+    if (end_minute <= s.start_minute) return std::nullopt;
     SessionInstance inst;
     inst.start = zone_->local_to_utc(day * 86400000 + std::int64_t(s.start_minute) * 60000);
-    inst.end = zone_->local_to_utc(day * 86400000 + std::int64_t(s.end_minute) * 60000);
+    inst.end = zone_->local_to_utc(day * 86400000 + std::int64_t(end_minute) * 60000);
     inst.trading_day = day;
     inst.segment = seg;
     return inst;

@@ -51,6 +51,24 @@ int DataHub::demand_priority(const QString& kind, const QString& key) const {
     return best;
 }
 
+QStringList DataHub::demand_users(const QString& kind, const QString& key) const {
+    std::vector<QPointer<QObject>> contexts;
+    {
+        std::lock_guard<std::mutex> lock(m_);
+        auto it = entries_.find(entry_key(kind, key));
+        if (it == entries_.end()) return {};
+        for (const auto& s : it->second.subs)
+            if (s->priority != NoDemand) contexts.push_back(s->context);
+    }
+    QStringList out;
+    for (const auto& c : contexts) {
+        QString label = c ? c->property("swaLiveUser").toString() : QString();
+        if (label.isEmpty()) label = c ? QString::fromLatin1(c->metaObject()->className()) : QString("background service");
+        out << label;
+    }
+    return out;
+}
+
 void DataHub::add(const std::shared_ptr<detail::Sub>& s, bool replay_last) {
     std::any last;
     {

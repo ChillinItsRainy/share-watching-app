@@ -50,6 +50,7 @@ struct BarState {
     bool is_first_realtime_bar{false};
     Value<bool> is_session_first;
     Value<bool> is_session_last;
+    bool is_missing{false};  // a slot without data: every price source is missing (data::Bar::missing)
 };
 
 class StudyBuilder;
