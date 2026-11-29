@@ -40,6 +40,9 @@ class PortfolioService;
 namespace eodhd {
 class RequestPlanner;
 }
+namespace sources {
+class SourceManager;
+}
 
 namespace ui {
 
@@ -59,10 +62,12 @@ struct AppContext {
     scripting::PluginManager* plugins{nullptr};
     portfolio::PortfolioService* portfolio{nullptr};
     eodhd::RequestPlanner* planner{nullptr};  // null in demo mode
+    sources::SourceManager* sources{nullptr};  // other free sources that fill intraday gaps
     bool demo{false};
     QString data_source;  // "EODHD" or "Demo (synthetic)"
     std::function<void(const QString& script_id)> open_script;   // opens the script editor tab
     std::function<void()> request_api_key;
+    std::function<void(const QString& source_id)> open_data_sources;  // Tools > Data sources, at that source
     std::function<void(const QString& id)> rebuild_script;       // build + hot reload
 };
 

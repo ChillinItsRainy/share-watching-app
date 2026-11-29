@@ -60,6 +60,9 @@ class ILiveProvider {
 public:
     virtual ~ILiveProvider() = default;
     virtual void set_demands(const QVector<QPair<Instrument, int>>& instruments, const QVector<QPair<QString, int>>& fx_pairs) = 0;
+    // Symbols whose charts have a gap EODHD has not published, with the smallest chart interval in
+    // minutes: a delayed snapshot of the session so far once per bar (design §5.4).
+    virtual void set_gap_fill(const QVector<QPair<Instrument, int>>& instruments) { (void)instruments; }
 };
 
 // ---------------------------------------------------------------- calendars

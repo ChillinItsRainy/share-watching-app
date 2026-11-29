@@ -90,6 +90,9 @@ public:
                    QString base_url = "https://eodhd.com/api/", QObject* parent = nullptr);
     ~RequestPlanner() override;
 
+    // A short sample of an answer for the log: the first `keep` records of a JSON list (each at most
+    // 160 characters), or the first 200 characters, with "[clipped: N records, B bytes]" when there is more.
+    static QString clip_body(const QByteArray& body, int keep = 2);
     void set_api_key(const QString& key);
     bool has_key() const;
     // Thread-safe: queues the request on the planner thread.
@@ -188,6 +191,10 @@ public:
              std::function<Millis(const QDate&)> date_to_t, BarsCb cb);
     void intraday(const QString& symbol, SourceInterval iv, qint64 from_s, qint64 to_s, int priority, BarsCb cb);
     void real_time(const QStringList& symbols, int priority, std::function<void(QVector<RealTimeQuote>, QString)> cb);
+    // Every US-listed share's Live (Delayed) quote in one request (ex=US): a flat 100 API calls, so
+    // cheaper than single quotes (1 call per symbol) only for more than 100 US symbols at a time.
+    void real_time_us_bulk(int priority, std::function<void(QVector<RealTimeQuote>, QString)> cb);
+    static constexpr int kUsBulkCost = 100;
     void search(const QString& query, int limit, std::function<void(QVector<Instrument>, QString)> cb);
     void exchanges(std::function<void(QVector<ExchangeInfo>, QString)> cb);
     void exchange_symbols(const QString& exchange, std::function<void(QVector<Instrument>, QString)> cb);

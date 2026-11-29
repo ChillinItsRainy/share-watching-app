@@ -179,7 +179,7 @@ ads--CDockWidget { background: palette(window); border-color: %8; }
 void MainWindow::build_panels() {
     watchlist_ = new WatchlistPanel(ctx_);
     portfolio_ = new PortfolioPanel(ctx_);
-    triggers_ = new TriggerEventsPanel();
+    triggers_ = new TriggerEventsPanel(&ctx_);
     auto* live = new LiveSymbolsPanel(ctx_);
     // Each panel is a dock window like a chart window: it can be moved, tabbed with other windows,
     // floated as its own OS window and closed (View menu reopens it). No scroll area: the panels'
@@ -367,6 +367,11 @@ void MainWindow::build_menus() {
     tools->addAction("EODHD API key…", this, [this] {
         if (ctx_.request_api_key) ctx_.request_api_key();
     });
+    ctx_.open_data_sources = [this](const QString& id) {
+        DataSourcesDialog d(ctx_, id, this);
+        d.exec();
+    };
+    tools->addAction("Data sources (fill intraday gaps)…", this, [this] { ctx_.open_data_sources({}); });
     auto* help = menuBar()->addMenu("&Help");
     // The diagnostic log (API keys are always masked) for reporting problems.
     help->addAction("Open log folder", this, [] {

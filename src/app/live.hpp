@@ -58,12 +58,31 @@ public:
     QSet<QString> silent_symbols() const { return silent_; }  // "stream:symbol", polled instead
     void set_api_key(const QString& key);
     void set_slots(int n) { alloc_.set_slots(n); }
+    // At least 60 s: the Live (Delayed) API refreshes about once a minute, so polling faster only
+    // spends calls (1 per symbol).
     void set_poll_seconds(int s);
-    int poll_seconds() const { return poll_.interval() / 1000; }
+    int poll_seconds() const { return period_s_; }
+    // When a symbol is next due a poll after `t`: 1 s after the next boundary of its period. Delayed
+    // symbols use the polling period (aligned to the clock: each minute at :01). Gap snapshots use the
+    // chart interval, anchored to the trading session like the chart's bars (US hourly bars end at :30).
+    static qint64 next_poll_time(const market::MarketCalendar* cal, const QString& rest_symbol, qint64 period_ms, bool session_anchored,
+                                 qint64 t);
+    // Whether one bulk request (ex=US, 100 calls) is cheaper than single quotes for this many US symbols.
+    static bool use_us_bulk(int us_symbols) { return us_symbols > eodhd::EodhdClient::kUsBulkCost; }
+    // Builds delayed 1-minute bars from each polled snapshot (charts, indicators and triggers).
+    void set_delayed_builder(history::DelayedBarBuilder* b) { delayed_builder_ = b; }
+    // The symbols polled by the last poll (for tests): closed markets are skipped.
+    QStringList last_polled() const { return last_polled_; }
+    // Whether a delayed symbol is due a poll: while its market trades and for 20 minutes after it closes
+    // (delayed prices still arrive); always when its hours are not known.
+    static bool should_poll(const market::MarketCalendar* cal, const QString& rest_symbol, qint64 now);
     // Whether real-time streams may be used; re-allocates the current demands.
     void set_websockets_available(bool on);
     void set_polling_available(bool on);
     void set_demands(const QVector<QPair<Instrument, int>>& instruments, const QVector<QPair<QString, int>>& fx) override;
+    // Charts with an unpublished gap: a snapshot of the session so far every 5 minutes, even when the
+    // symbol streams (1 call each time; the stream, not the snapshot, makes the bars).
+    void set_gap_fill(const QVector<QPair<Instrument, int>>& instruments) override;
     void shutdown() { ws_.shutdown(); }
 
 Q_SIGNALS:
@@ -88,6 +107,16 @@ private:
     eodhd::SubscriptionAllocator alloc_;
     QTimer poll_;
     QHash<QString, InstrumentId> delayed_symbols_;  // REST symbol -> instrument (0 for FX pairs)
+    history::DelayedBarBuilder* delayed_builder_{nullptr};
+    struct Gap {
+        InstrumentId id{0};
+        int minutes{1};
+    };
+    QHash<QString, Gap> gap_symbols_;  // REST symbol -> instrument and chart interval
+    QHash<QString, qint64> due_;       // REST symbol -> when it is next due a poll
+    int period_s_{60};
+    void reschedule();
+    QStringList last_polled_;
     QVector<QPair<Instrument, int>> last_instruments_;
     QVector<QPair<QString, int>> last_fx_;
     bool ws_on_{false};  // off until the account is known to allow streaming

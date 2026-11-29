@@ -64,19 +64,26 @@ struct BarRec {
     double o{0}, h{0}, l{0}, c{0};
     double v{kNaN};
     double adj_c{kNaN};
-    quint8 status{0};  // kBar* bits; 0 = final
+    quint16 status{0};  // kBar* bits; 0 = final
     bool has_volume() const { return std::isfinite(v); }
 };
 
 // BarRec::status bits (design §6.4).
-constexpr quint8 kBarProvisional = 1;  // may still change (recent, or built from the live feed)
-constexpr quint8 kBarNoTrade = 2;      // EODHD's empty row: market open, nothing traded (no prices; never a chart bar)
-constexpr quint8 kBarKagiYang = 4;     // Kagi transform: a yang (thick) segment
-constexpr quint8 kBarMissing = 8;      // placeholder: market open, but no data from EODHD
-constexpr quint8 kBarPending = 16;     // placeholder: market open, not yet published by EODHD
-constexpr quint8 kBarAuction = 32;     // closing auction, stamped just after the regular close
-constexpr quint8 kBarExtended = 64;    // pre-market or after-hours
-constexpr quint8 kBarIncomplete = 128; // built from fewer source bars than the market was open for
+constexpr quint16 kBarProvisional = 1;  // may still change (recent, or built from the live feed)
+constexpr quint16 kBarNoTrade = 2;      // EODHD's empty row: market open, nothing traded (no prices; never a chart bar)
+constexpr quint16 kBarKagiYang = 4;     // Kagi transform: a yang (thick) segment
+constexpr quint16 kBarMissing = 8;      // placeholder: market open, but no data from EODHD
+constexpr quint16 kBarPending = 16;     // placeholder: market open, not yet published by EODHD
+constexpr quint16 kBarAuction = 32;     // closing auction, stamped just after the regular close
+constexpr quint16 kBarExtended = 64;    // pre-market or after-hours
+constexpr quint16 kBarIncomplete = 128; // built from fewer source bars than the market was open for
+constexpr quint16 kBarDelayed = 256;    // built from EODHD's Live (Delayed) snapshots, 15-20 min behind for stocks
+constexpr quint16 kBarAltSource = 512;  // filled from another free source (Data sources) until EODHD publishes its own
+constexpr int kBarAltSourceShift = 10;  // bits 10-12: which source (SourceInfo::index, 1..7)
+inline int alt_source_index(quint16 status) { return (status & kBarAltSource) ? (status >> kBarAltSourceShift) & 0x7 : 0; }
+inline quint16 alt_source_status(int index) { return quint16(kBarAltSource | ((index & 0x7) << kBarAltSourceShift)); }
+// Display name of an alternative source by its index (e.g. "Kraken"); empty if unknown.
+QString alt_source_name(int index);
 inline bool is_placeholder(const BarRec& b) { return (b.status & (kBarMissing | kBarPending)) != 0; }
 inline bool is_provisional(const BarRec& b) { return (b.status & kBarProvisional) != 0; }
 // The last bar with prices, skipping placeholders (nth = 1 gives the one before it); nullptr if none.
@@ -108,6 +115,12 @@ struct BarSeries {
     QString source;                          // "1m", "5m", "1h", "1d"
     QString notice;                          // e.g. "not available at this resolution for this range"
     int outside_hours{0};                    // source bars outside trading hours, not shown
+    // The latest Live (Delayed) snapshot of the session so far, for what a gap can still say.
+    struct SessionSoFar {
+        bool valid{false};
+        double open{kNaN}, high{kNaN}, low{kNaN}, last{kNaN};
+        Millis time{0};  // the snapshot's quote time
+    } session_so_far;
     int missing_slots{0}, pending_slots{0};  // placeholders among `bars`
     quint64 revision{0};
 };

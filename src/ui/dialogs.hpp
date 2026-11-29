@@ -248,6 +248,25 @@ private:
     QLineEdit* key_;
 };
 
+// Tools > Data sources: the free sources that fill intraday gaps, what each needs and its keys.
+class DataSourcesDialog : public QDialog {
+    Q_OBJECT
+public:
+    // `context`: why it opened (e.g. a chart's gap), shown above the list.
+    DataSourcesDialog(AppContext& ctx, const QString& focus_id = {}, QWidget* parent = nullptr, const QString& context = {});
+    void select(const QString& id);
+    QString selected() const;
+    QString detail_text() const;  // tests
+
+private:
+    void refresh_list();
+    void show_source(const QString& id);
+    AppContext& ctx_;
+    class QListWidget* list_;
+    QWidget* detail_;
+    QString current_;
+};
+
 class SettingsDialog : public QDialog {
     Q_OBJECT
 public:
@@ -287,38 +306,55 @@ private:
     QTableWidget* usage_;
 };
 
+// Add or edit a portfolio transaction. Only the fields that apply to the type are shown:
+//   buy / sell        Symbol*, Units*, Price per unit* or Total price*, Transaction currency*, fee, date
+//   income / expense  Amount*, Transaction currency*, optional symbol (e.g. the share paying a dividend)
+//   deposit / withdraw Amount*, Transaction currency*
+// Required fields have red labels ending in " *". Name, ticker, ISIN, exchange and instrument
+// currency come from the chosen symbol and are shown as text. The transaction currency is the
+// currency of the price, the total and the fee; units, price per unit and total price complete
+// each other (units x price = total).
 class TransactionDialog : public QDialog {
     Q_OBJECT
 public:
     TransactionDialog(AppContext& ctx, const store::TxnRow& initial, QWidget* parent = nullptr);
     store::TxnRow transaction() const { return t_; }
     std::function<QString()> base_currency_fn;
+    // For tests: the label shown for a field ("" when its row is hidden) and whether it is marked required.
+    QString row_label(QWidget* field) const;
+    bool row_visible(QWidget* field) const;
 
 private:
     void search(const QString& text, bool description);
     void pick(const Instrument& in);
-    void sync_total(bool from_price);
+    void show_instrument(const QString& name, const QString& ticker, const QString& isin, const QString& exchange, const QString& ccy);
+    void units_or_price_changed(bool price_edited);
     void type_changed();
+    void update_derived();
+    void refresh_fx();
+    void set_required(QWidget* field, bool required);
     void accept_if_valid();
     AppContext& ctx_;
     store::TxnRow t_;
     QComboBox* type_;
     QComboBox* subtype_;
     QLineEdit* symbol_;
-    QLineEdit* description_;
+    QLineEdit* description_;  // search by name
     QListWidget* results_;
-    QLineEdit* ticker_;
-    QLineEdit* isin_;
+    QLabel* name_;            // from the symbol
+    QLabel* ticker_;
+    QLabel* isin_;
+    QLabel* exchange_;
+    QLabel* currency_;        // instrument currency
     QLineEdit* security_id_;
     QComboBox* security_type_;
-    QLineEdit* currency_;
-    QLineEdit* exchange_;
     QDateTimeEdit* date_;
     QDoubleSpinBox* units_;
     QDoubleSpinBox* price_;
     QDoubleSpinBox* total_;
+    QComboBox* txn_currency_;
     QDoubleSpinBox* fee_;
-    QLineEdit* fee_currency_;
+    QLabel* cost_;            // total with fees (buy) or after fees (sell)
     QDoubleSpinBox* amount_;
     QLineEdit* fx_;
     QLineEdit* notes_;
@@ -327,8 +363,13 @@ private:
     QTimer debounce_;
     bool desc_mode_{false};
     bool syncing_{false};
+    bool total_led_{false};   // the user typed the total last: units then give the price
+    bool fx_auto_{true};      // the FX rate was filled in, not typed
     InstrumentId instrument_{0};
+    QString instrument_ccy_;
     QFormLayout* form_{nullptr};
+    QHash<QWidget*, QString> label_text_;
+    QHash<QWidget*, bool> required_;
 };
 
 class PortfolioSettingsDialog : public QDialog {

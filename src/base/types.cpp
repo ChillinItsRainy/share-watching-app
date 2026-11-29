@@ -106,4 +106,16 @@ QString format_price(double v, int decimals) {
     return QLocale::c().toString(v, 'f', decimals < 0 ? auto_decimals(v) : decimals);
 }
 
+QString alt_source_name(int index) {
+    // Indexes are stored in the market cache: never reuse or renumber them.
+    switch (index) {
+        case 1: return "Kraken";
+        case 2: return "Coinbase";
+        case 3: return "Binance";
+        case 4: return "Alpaca";
+        case 5: return "OANDA";
+        default: return {};
+    }
+}
+
 }  // namespace swa

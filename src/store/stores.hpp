@@ -74,6 +74,10 @@ public:
                               bool newest_first = false);
     std::optional<BarRec> last_bar(InstrumentId id, SourceInterval iv);
     std::optional<BarRec> first_bar(InstrumentId id, SourceInterval iv);
+    // Bars from other free sources (kBarAltSource) in [from, to): first and last bar time, if any.
+    std::optional<QPair<Millis, Millis>> alt_bar_span(InstrumentId id, SourceInterval iv, Millis from, Millis to);
+    // Removes them (EODHD's own data has replaced that time); returns how many.
+    int delete_alt_bars(InstrumentId id, SourceInterval iv, Millis from, Millis to);
     qint64 bar_count(InstrumentId id, SourceInterval iv);
 
     // Coverage ------------------------------------------------------------
@@ -155,8 +159,11 @@ struct TxnRow {
     QString symbol, description, ticker, isin, security_id, security_id_type, currency, exchange;
     Millis date{0};
     double units{0}, price{0}, total{0}, fee{0};
-    QString fee_currency;
-    double fx_rate{kNaN};  // instrument (or cash) currency -> portfolio base
+    QString fee_currency;  // legacy: the fee's currency when txn_currency is empty
+    // The currency the price, total and fee are in (what was paid or received); empty = the
+    // instrument currency (rows saved before this field existed).
+    QString txn_currency;
+    double fx_rate{kNaN};  // transaction (or cash) currency -> portfolio base, per major unit
     double amount{0};      // income/expense/deposit/withdraw (in `currency`)
     double split_ratio{kNaN};
     QString notes;
@@ -180,7 +187,7 @@ public:
     QVector<PortfolioRow> portfolios();
     qint64 save_portfolio(const PortfolioRow& p);
     QVector<TxnRow> transactions(qint64 portfolio_id);
-    qint64 save_transaction(const TxnRow& t);
+    qint64 save_transaction(const TxnRow& t);  // the id, or 0 when it could not be saved
     void delete_transaction(qint64 id);
 
     // A chart window's saved setup (chart settings and layers) per symbol; symbol "" is the default.

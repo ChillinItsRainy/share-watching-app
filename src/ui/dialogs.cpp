@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "ui/dialogs.hpp"
 
+#include "sources/sources.hpp"
+
 #include <QCheckBox>
 #include <QColorDialog>
 #include <QComboBox>
@@ -19,6 +21,7 @@
 #include <QMenu>
 #include <QMessageBox>
 #include <QPlainTextEdit>
+#include <QPointer>
 #include <QPushButton>
 #include <QScrollArea>
 #include <QSpinBox>
@@ -1125,7 +1128,9 @@ SettingsDialog::SettingsDialog(AppContext& ctx, QWidget* parent) : QDialog(paren
     slots_->setValue(ctx_.user->setting("ws_slots", 50).toInt());
     df->addRow("WebSocket symbol slots", slots_);
     poll_ = new QSpinBox(data);
-    poll_->setRange(15, 3600);
+    poll_->setRange(60, 3600);  // EODHD's delayed quotes refresh about once a minute
+    poll_->setToolTip("How often delayed quotes are polled (1 API call per symbol). EODHD refreshes them about "
+                      "once a minute, so faster polling would only spend calls.");
     poll_->setSuffix(" s");
     poll_->setValue(ctx_.user->setting("poll_seconds", 60).toInt());
     df->addRow("Delayed polling interval", poll_);
@@ -1286,82 +1291,103 @@ void DataBrowserDialog::run() {
 TransactionDialog::TransactionDialog(AppContext& ctx, const store::TxnRow& initial, QWidget* parent)
     : QDialog(parent), ctx_(ctx), t_(initial) {
     setWindowTitle(initial.id ? "Edit transaction" : "Add transaction");
-    resize(560, 640);
+    resize(560, 600);
     auto* v = new QVBoxLayout(this);
     form_ = new QFormLayout();
     type_ = new QComboBox(this);
     for (const char* x : {"buy", "sell", "income", "expense", "deposit", "withdraw"}) type_->addItem(QString(x).at(0).toUpper() + QString(x).mid(1), x);
     type_->setCurrentIndex(std::max(0, type_->findData(initial.type.isEmpty() ? "buy" : initial.type)));
     subtype_ = new QComboBox(this);
-    form_->addRow("Type", type_);
-    form_->addRow("Subtype", subtype_);
     symbol_ = new QLineEdit(initial.symbol, this);
     symbol_->setPlaceholderText("e.g. VWRL.L or VWRL* (wildcards * ?)");
-    description_ = new QLineEdit(initial.description, this);
-    description_->setPlaceholderText("e.g. Vanguard FTSE All-World*");
+    description_ = new QLineEdit(this);
+    description_->setPlaceholderText("search by name, e.g. Vanguard FTSE All-World*");
     results_ = new QListWidget(this);
     results_->setMaximumHeight(120);
     results_->hide();
-    ticker_ = new QLineEdit(initial.ticker, this);
-    isin_ = new QLineEdit(initial.isin, this);
+    auto text_field = [this] {
+        auto* l = new QLabel(QStringLiteral("—"), this);
+        l->setTextInteractionFlags(Qt::TextSelectableByMouse);
+        return l;
+    };
+    name_ = text_field();
+    name_->setWordWrap(true);
+    ticker_ = text_field();
+    isin_ = text_field();
+    exchange_ = text_field();
+    currency_ = text_field();
     security_id_ = new QLineEdit(initial.security_id, this);
     security_type_ = new QComboBox(this);
     security_type_->addItems({"", "SEDOL", "CUSIP", "FIGI", "WKN", "Other"});
     security_type_->setCurrentText(initial.security_id_type);
-    currency_ = new QLineEdit(initial.currency, this);
-    exchange_ = new QLineEdit(initial.exchange, this);
     date_ = new QDateTimeEdit(initial.date ? QDateTime::fromMSecsSinceEpoch(initial.date) : QDateTime::currentDateTime(), this);
     date_->setCalendarPopup(true);
     date_->setDisplayFormat("yyyy-MM-dd HH:mm");
     date_->setMaximumDateTime(QDateTime::currentDateTime().addSecs(60));
-    units_ = new QDoubleSpinBox(this);
-    units_->setRange(0, 1e12);
-    units_->setDecimals(6);
-    units_->setValue(initial.units);
-    price_ = new QDoubleSpinBox(this);
-    price_->setRange(0, 1e12);
-    price_->setDecimals(6);
-    price_->setValue(initial.price);
-    total_ = new QDoubleSpinBox(this);
-    total_->setRange(0, 1e15);
-    total_->setDecimals(4);
-    total_->setValue(initial.total);
-    fee_ = new QDoubleSpinBox(this);
-    fee_->setRange(0, 1e9);
-    fee_->setDecimals(4);
-    fee_->setValue(initial.fee);
-    fee_currency_ = new QLineEdit(initial.fee_currency, this);
-    fee_currency_->setPlaceholderText("instrument currency");
-    amount_ = new QDoubleSpinBox(this);
-    amount_->setRange(0, 1e15);
-    amount_->setDecimals(4);
-    amount_->setValue(initial.amount);
+    auto number = [this](double max, int decimals, double value) {
+        auto* b = new QDoubleSpinBox(this);
+        b->setRange(0, max);
+        b->setDecimals(decimals);
+        b->setValue(value);
+        b->setGroupSeparatorShown(true);
+        return b;
+    };
+    units_ = number(1e12, 6, initial.units);
+    price_ = number(1e12, 6, initial.price);
+    total_ = number(1e15, 4, initial.total);
+    fee_ = number(1e9, 4, initial.fee);
+    amount_ = number(1e15, 4, initial.amount);
+    txn_currency_ = new QComboBox(this);
+    txn_currency_->setEditable(true);  // any ISO code; the list holds the common ones
+    txn_currency_->addItems(currency_list());
+    cost_ = text_field();
     fx_ = new QLineEdit(std::isfinite(initial.fx_rate) ? QString::number(initial.fx_rate, 'g', 10) : QString(), this);
     fx_->setPlaceholderText("from the daily FX close on the date");
+    fx_auto_ = !std::isfinite(initial.fx_rate);
     notes_ = new QLineEdit(initial.notes, this);
-    form_->addRow("Symbol", symbol_);
-    form_->addRow("Description", description_);
-    form_->addRow("", results_);
-    form_->addRow("Ticker", ticker_);
-    form_->addRow("ISIN", isin_);
     auto* sid = new QWidget(this);
     auto* sh = new QHBoxLayout(sid);
     sh->setContentsMargins(0, 0, 0, 0);
     sh->addWidget(security_type_);
     sh->addWidget(security_id_, 1);
-    form_->addRow("Security ID", sid);
-    form_->addRow("Instrument currency", currency_);
-    form_->addRow("Exchange", exchange_);
-    form_->addRow("Transaction date", date_);
-    form_->addRow("Units", units_);
-    form_->addRow("Price per unit", price_);
-    form_->addRow("Total price", total_);
-    form_->addRow("Trading fee", fee_);
-    form_->addRow("Fee currency", fee_currency_);
-    form_->addRow("Amount", amount_);
-    form_->addRow("FX rate to base (optional)", fx_);
-    form_->addRow("Notes", notes_);
+    for (auto [w, n] : std::initializer_list<std::pair<QWidget*, const char*>>{
+             {type_, "type"}, {symbol_, "symbol"}, {name_, "name"}, {ticker_, "ticker"}, {isin_, "isin"}, {exchange_, "exchange"},
+             {currency_, "instrument_currency"}, {units_, "units"}, {price_, "price"}, {total_, "total"}, {fee_, "fee"},
+             {txn_currency_, "transaction_currency"}, {amount_, "amount"}, {cost_, "cost"}, {fx_, "fx"}, {date_, "date"}})
+        w->setObjectName(n);
+    // Rows, in order. Labels are set by type_changed() (required ones red with " *").
+    auto row = [this](const QString& label, QWidget* field) {
+        label_text_[field] = label;
+        form_->addRow(label, field);
+    };
+    row("Type", type_);
+    row("Subtype", subtype_);
+    row("Symbol", symbol_);
+    row("Find by name", description_);
+    row("", results_);
+    row("Name", name_);
+    row("Ticker", ticker_);
+    row("ISIN", isin_);
+    row("Exchange", exchange_);
+    row("Instrument currency", currency_);
+    row("Security ID", sid);
+    label_text_[security_id_] = "Security ID";
+    row("Transaction date", date_);
+    row("Units", units_);
+    row("Price per unit", price_);
+    row("Total price", total_);
+    row("Trading fee", fee_);
+    row("Transaction currency", txn_currency_);
+    row("Amount", amount_);
+    row("Cost incl. fees", cost_);
+    row("FX rate to base", fx_);
+    row("Notes", notes_);
     v->addLayout(form_);
+    auto* legend = new QLabel("<span style='color:#ef5350'>Red fields marked *</span> are required. Fields shown as text come from the "
+                              "symbol; the price, total and fee are in the transaction currency.",
+                              this);
+    legend->setWordWrap(true);
+    v->addWidget(legend);
     error_ = new QLabel(this);
     error_->setStyleSheet("color: #ef5350");
     error_->setWordWrap(true);
@@ -1385,51 +1411,164 @@ TransactionDialog::TransactionDialog(AppContext& ctx, const store::TxnRow& initi
         const int i = results_->row(it);
         if (i >= 0 && i < found_.size()) pick(found_[i]);
     });
-    connect(units_, &QDoubleSpinBox::valueChanged, this, [this] { sync_total(true); });
-    connect(price_, &QDoubleSpinBox::valueChanged, this, [this] { sync_total(true); });
-    connect(total_, &QDoubleSpinBox::valueChanged, this, [this] { sync_total(false); });
-    connect(type_, &QComboBox::currentIndexChanged, this, &TransactionDialog::type_changed);
-    connect(isin_, &QLineEdit::textChanged, this, [this](const QString& s) {
-        isin_->setStyleSheet(s.isEmpty() || market::valid_isin(s) ? "" : "border: 1px solid #ef5350;");
+    // Units x price per unit = total price: whichever of price and total was typed last is kept,
+    // and the other follows (so typing the total, then the units, gives the price).
+    connect(units_, &QDoubleSpinBox::valueChanged, this, [this] { units_or_price_changed(!total_led_); });
+    connect(price_, &QDoubleSpinBox::valueChanged, this, [this] {
+        if (syncing_) return;
+        total_led_ = false;
+        units_or_price_changed(true);
     });
+    connect(total_, &QDoubleSpinBox::valueChanged, this, [this] {
+        if (syncing_) return;
+        total_led_ = true;
+        units_or_price_changed(false);
+    });
+    connect(fee_, &QDoubleSpinBox::valueChanged, this, &TransactionDialog::update_derived);
+    connect(type_, &QComboBox::currentIndexChanged, this, &TransactionDialog::type_changed);
+    connect(txn_currency_, &QComboBox::currentTextChanged, this, [this] {
+        update_derived();
+        refresh_fx();
+    });
+    connect(date_, &QDateTimeEdit::dateTimeChanged, this, &TransactionDialog::refresh_fx);
+    connect(fx_, &QLineEdit::textEdited, this, [this] { fx_auto_ = fx_->text().trimmed().isEmpty(); });
+    // The instrument: the stored one when editing, else what the symbol resolves to.
     instrument_ = initial.instrument;
+    instrument_ccy_ = initial.currency;
+    show_instrument(initial.description, initial.ticker, initial.isin, initial.exchange, initial.currency);
+    if (!initial.symbol.isEmpty())
+        if (auto in = ctx_.master->resolve(initial.symbol)) {
+            instrument_ = in->id;
+            if (initial.description.isEmpty()) show_instrument(in->name, in->code, in->isin, in->exchange, in->currency);
+        }
+    // Transaction currency: the stored one, else the legacy fee currency / instrument currency.
+    const QString tc = !initial.txn_currency.isEmpty() ? initial.txn_currency
+                       : !initial.fee_currency.isEmpty() ? initial.fee_currency
+                                                         : initial.currency;
+    if (!tc.isEmpty()) txn_currency_->setCurrentText(tc);
+    total_led_ = initial.total > 0 && !(initial.price > 0);
     type_changed();
+    update_derived();
+    QTimer::singleShot(0, this, &TransactionDialog::refresh_fx);  // after the caller sets base_currency_fn
+}
+
+QString TransactionDialog::row_label(QWidget* field) const {
+    if (!row_visible(field)) return {};
+    auto* l = qobject_cast<QLabel*>(form_->labelForField(field == security_id_ ? security_id_->parentWidget() : field));
+    return l ? l->text() : QString();
+}
+
+bool TransactionDialog::row_visible(QWidget* field) const {
+    QWidget* w = field == security_id_ ? security_id_->parentWidget() : field;
+    int r = -1;
+    QFormLayout::ItemRole role;
+    form_->getWidgetPosition(w, &r, &role);
+    return r >= 0 && form_->isRowVisible(r);
+}
+
+void TransactionDialog::set_required(QWidget* field, bool required) {
+    required_[field] = required;
+    QWidget* w = field == security_id_ ? security_id_->parentWidget() : field;
+    if (auto* l = qobject_cast<QLabel*>(form_->labelForField(w))) {
+        l->setText(label_text_.value(field) + (required ? " *" : ""));
+        l->setStyleSheet(required ? "color: #ef5350; font-weight: bold;" : "");
+    }
+}
+
+void TransactionDialog::show_instrument(const QString& name, const QString& ticker, const QString& isin, const QString& exchange,
+                                        const QString& ccy) {
+    auto put = [](QLabel* l, const QString& s) { l->setText(s.trimmed().isEmpty() ? QStringLiteral("—") : s); };
+    put(name_, name);
+    put(ticker_, ticker);
+    put(isin_, isin);
+    put(exchange_, exchange);
+    put(currency_, ccy);
+    instrument_ccy_ = ccy;
 }
 
 void TransactionDialog::type_changed() {
     const QString t = type_->currentData().toString();
     const bool trade = t == "buy" || t == "sell";
+    const bool cash_with_symbol = t == "income" || t == "expense";
     subtype_->clear();
     if (t == "income") subtype_->addItems({"dividend", "interest", "other"});
     else if (t == "expense") subtype_->addItems({"fee", "tax", "other"});
-    subtype_->setEnabled(t == "income" || t == "expense");
     if (!t_.subtype.isEmpty()) subtype_->setCurrentText(t_.subtype);
-    for (QWidget* w : std::initializer_list<QWidget*>{units_, price_, total_, fee_, fee_currency_}) {
-        w->setEnabled(trade);
-        if (auto* l = form_->labelForField(w)) l->setEnabled(trade);
-    }
-    amount_->setEnabled(!trade);
-    for (QWidget* w : std::initializer_list<QWidget*>{ticker_, isin_, exchange_})
-        w->setEnabled(trade || t == "income" || t == "expense");
+    // Fields that do not apply to the type are removed (not disabled); the rest close up.
+    auto show = [this](QWidget* field, bool on) {
+        QWidget* w = field == security_id_ ? security_id_->parentWidget() : field;
+        int r = -1;
+        QFormLayout::ItemRole role;
+        form_->getWidgetPosition(w, &r, &role);
+        if (r >= 0) form_->setRowVisible(r, on);
+    };
+    const bool symbol = trade || cash_with_symbol;
+    show(subtype_, cash_with_symbol);
+    for (QWidget* w : std::initializer_list<QWidget*>{symbol_, description_, name_, ticker_, isin_, exchange_, currency_, security_id_}) show(w, symbol);
+    if (!symbol) results_->hide();
+    show(results_, symbol && results_->count() > 0 && results_->isVisible());
+    for (QWidget* w : std::initializer_list<QWidget*>{units_, price_, total_, fee_, cost_}) show(w, trade);
+    show(amount_, !trade);
+    if (auto* l = qobject_cast<QLabel*>(form_->labelForField(cost_))) l->setText(t == "sell" ? "Proceeds after fees" : "Cost incl. fees");
+    label_text_[amount_] = t == "income" ? "Amount received" : t == "expense" ? "Amount paid" : t == "deposit" ? "Amount deposited" : "Amount withdrawn";
+    label_text_[symbol_] = cash_with_symbol ? "Symbol (optional)" : "Symbol";
+    // Required: what the portfolio needs to work.
+    set_required(type_, false);
+    set_required(symbol_, trade);
+    set_required(units_, trade);
+    set_required(price_, trade);
+    set_required(total_, trade);
+    set_required(txn_currency_, true);
+    set_required(amount_, !trade);
+    for (QWidget* w : std::initializer_list<QWidget*>{subtype_, description_, security_id_, date_, fee_, fx_, notes_}) set_required(w, false);
+    refresh_fx();
 }
 
-void TransactionDialog::sync_total(bool from_price) {
+void TransactionDialog::units_or_price_changed(bool price_edited) {
     if (syncing_) return;
     syncing_ = true;
-    if (from_price) total_->setValue(units_->value() * price_->value());
+    if (price_edited) total_->setValue(units_->value() * price_->value());
     else if (units_->value() > 0) price_->setValue(total_->value() / units_->value());
     syncing_ = false;
+    update_derived();
+}
+
+void TransactionDialog::update_derived() {
+    // What a trade costs or brings in, in the transaction currency (this is not the Amount field,
+    // which is for income, expenses, deposits and withdrawals).
+    const bool sell = type_->currentData().toString() == "sell";
+    const double v = sell ? total_->value() - fee_->value() : total_->value() + fee_->value();
+    cost_->setText(QLocale().toString(v, 'f', 2) + " " + txn_currency_->currentText());
+}
+
+void TransactionDialog::refresh_fx() {
+    // Filled in from the daily FX close on the transaction date (transaction currency -> base), unless typed.
+    if (!fx_auto_ || !base_currency_fn || !ctx_.fx) return;
+    const QString from = fx::major_of(txn_currency_->currentText().trimmed());
+    const QString base = base_currency_fn();
+    if (auto* l = qobject_cast<QLabel*>(form_->labelForField(fx_))) l->setText(QString("FX rate, %1 to %2").arg(from.isEmpty() ? "?" : from, base));
+    if (from.isEmpty() || from == base) {
+        fx_->clear();
+        return;
+    }
+    const auto r = ctx_.fx->historical(from, base, date_->dateTime().toMSecsSinceEpoch());
+    fx_->setText(r.valid() ? QString::number(r.value, 'g', 8) : QString());
 }
 
 void TransactionDialog::search(const QString& text, bool) {
     if (text.trimmed().size() < 1) {
         results_->hide();
+        type_changed();
         return;
     }
     ctx_.master->search(text, 20, {}, {}, [this](QVector<Instrument> r, bool) {
         found_ = r;
         results_->clear();
         for (const auto& in : r) results_->addItem(in.symbol() + "  —  " + in.name + "  (" + in.currency + ")");
+        int row = -1;
+        QFormLayout::ItemRole role;
+        form_->getWidgetPosition(results_, &row, &role);
+        if (row >= 0) form_->setRowVisible(row, !r.isEmpty());
         results_->setVisible(!r.isEmpty());
     });
 }
@@ -1437,54 +1576,80 @@ void TransactionDialog::search(const QString& text, bool) {
 void TransactionDialog::pick(const Instrument& in) {
     instrument_ = in.id;
     symbol_->setText(in.symbol());
-    description_->setText(in.name);
-    ticker_->setText(in.code);
-    isin_->setText(in.isin);
-    currency_->setText(in.currency);
-    exchange_->setText(in.exchange);
+    description_->clear();
+    show_instrument(in.name, in.code, in.isin, in.exchange, in.currency);
+    // The price is usually quoted in the instrument currency.
+    txn_currency_->setCurrentText(in.currency);
     results_->hide();
-    if (fx_->text().isEmpty() && base_currency_fn) {
-        // Pre-filled from the daily FX close on the transaction date (major units -> portfolio base).
-        const auto r = ctx_.fx->historical(fx::major_of(in.currency), base_currency_fn(), date_->dateTime().toMSecsSinceEpoch());
-        if (r.valid()) fx_->setText(QString::number(r.value, 'g', 8));
-    }
+    int row = -1;
+    QFormLayout::ItemRole role;
+    form_->getWidgetPosition(results_, &row, &role);
+    if (row >= 0) form_->setRowVisible(row, false);
+    refresh_fx();
 }
 
 void TransactionDialog::accept_if_valid() {
     store::TxnRow t = t_;
     t.type = type_->currentData().toString();
-    t.subtype = subtype_->isEnabled() ? subtype_->currentText() : QString();
-    t.symbol = symbol_->text().trimmed();
+    const bool trade = t.type == "buy" || t.type == "sell";
+    const bool with_symbol = trade || t.type == "income" || t.type == "expense";
+    t.subtype = t.type == "income" || t.type == "expense" ? subtype_->currentText() : QString();
+    t.symbol = with_symbol ? symbol_->text().trimmed() : QString();
     if (!t.symbol.isEmpty()) {
         if (auto in = ctx_.master->resolve(t.symbol)) {
             t.symbol = in->symbol();
             instrument_ = in->id;
+            if (instrument_ccy_.isEmpty()) show_instrument(in->name, in->code, in->isin, in->exchange, in->currency);
         }
     }
-    t.instrument = instrument_;
-    t.description = description_->text().trimmed();
-    t.ticker = ticker_->text().trimmed();
-    t.isin = isin_->text().trimmed().toUpper();
-    t.security_id = security_id_->text().trimmed();
-    t.security_id_type = security_type_->currentText();
-    t.currency = currency_->text().trimmed();
-    t.exchange = exchange_->text().trimmed();
+    auto text_of = [](QLabel* l) { return l->text() == QStringLiteral("—") ? QString() : l->text(); };
+    t.instrument = t.symbol.isEmpty() ? 0 : instrument_;
+    t.description = t.symbol.isEmpty() ? QString() : text_of(name_);
+    t.ticker = t.symbol.isEmpty() ? QString() : text_of(ticker_);
+    t.isin = t.symbol.isEmpty() ? QString() : text_of(isin_);
+    t.exchange = t.symbol.isEmpty() ? QString() : text_of(exchange_);
+    t.security_id = with_symbol ? security_id_->text().trimmed() : QString();
+    t.security_id_type = with_symbol ? security_type_->currentText() : QString();
     t.date = date_->dateTime().toMSecsSinceEpoch();
-    t.units = units_->value();
-    t.price = price_->value();
-    t.total = total_->value();
-    t.fee = fee_->value();
-    t.fee_currency = fee_currency_->text().trimmed();
-    t.amount = amount_->value();
+    const QString tc = txn_currency_->currentText().trimmed().toUpper();
+    t.txn_currency = tc;
+    if (trade) {
+        t.currency = text_of(currency_);  // the instrument's currency
+        t.units = units_->value();
+        t.price = price_->value();
+        t.total = total_->value();
+        t.fee = fee_->value();
+        t.fee_currency = tc;  // fees are in the transaction currency
+        t.amount = 0;
+    } else {
+        t.currency = tc;  // cash currency
+        t.units = t.price = t.total = t.fee = 0;
+        t.fee_currency.clear();
+        t.amount = amount_->value();
+    }
     bool ok = false;
     const double fx = fx_->text().toDouble(&ok);
     t.fx_rate = ok && fx > 0 ? fx : kNaN;
     t.notes = notes_->text();
+    // Required fields: outline the missing ones and say what is needed.
+    QStringList missing;
+    auto need = [&](QWidget* w, bool ok_value, const QString& what) {
+        w->setStyleSheet(ok_value ? QString() : QStringLiteral("border: 1px solid #ef5350;"));
+        if (!ok_value) missing << what;
+    };
+    if (trade) {
+        need(symbol_, !t.symbol.isEmpty() && !t.currency.isEmpty(), "a symbol (choose it from the search results)");
+        need(units_, t.units > 0, "the number of units");
+        need(price_, t.price > 0 || t.total > 0, "the price per unit or the total price");
+        total_->setStyleSheet(price_->styleSheet());
+    } else {
+        need(amount_, t.amount > 0, "the amount");
+    }
+    need(txn_currency_, tc.size() == 3, "the transaction currency (a 3-letter code)");
     QString err;
-    if (!t.isin.isEmpty() && !market::valid_isin(t.isin)) err = "The ISIN check digit is not valid (ISO 6166)";
-    if (t.security_id_type == "SEDOL" && !t.security_id.isEmpty() && !market::valid_sedol(t.security_id)) err = "The SEDOL check digit is not valid";
-    if (t.security_id_type == "CUSIP" && !t.security_id.isEmpty() && !market::valid_cusip(t.security_id)) err = "The CUSIP check digit is not valid";
-    if ((t.type == "buy" || t.type == "sell") && t.currency.isEmpty()) err = "Instrument currency is required";
+    if (!missing.isEmpty()) err = "Please enter " + missing.join(", ") + ".";
+    else if (t.security_id_type == "SEDOL" && !t.security_id.isEmpty() && !market::valid_sedol(t.security_id)) err = "The SEDOL check digit is not valid";
+    else if (t.security_id_type == "CUSIP" && !t.security_id.isEmpty() && !market::valid_cusip(t.security_id)) err = "The CUSIP check digit is not valid";
     if (!err.isEmpty()) {
         error_->setText(err);
         return;
@@ -1544,6 +1709,231 @@ bool confirm_plugin_trust(QWidget* parent, const QString& path, const QString& s
     box.setStandardButtons(QMessageBox::Yes | QMessageBox::No);
     box.setDefaultButton(QMessageBox::No);
     return box.exec() == QMessageBox::Yes;
+}
+
+// ================================================================ DataSourcesDialog
+namespace {
+QString source_state_text(sources::SourceManager& m, const sources::Source& s) {
+    const auto& i = s.info();
+    switch (m.state(i.id)) {
+        case sources::State::Off: return "off";
+        case sources::State::NeedsKey: return "needs a key";
+        case sources::State::Ready: return i.fields.isEmpty() ? "on (no key needed)" : "on";
+    }
+    return {};
+}
+}  // namespace
+
+DataSourcesDialog::DataSourcesDialog(AppContext& ctx, const QString& focus_id, QWidget* parent, const QString& context)
+    : QDialog(parent), ctx_(ctx) {
+    setWindowTitle("Data sources");
+    resize(980, 640);
+    auto* v = new QVBoxLayout(this);
+    if (!context.isEmpty()) {
+        auto* why = new QLabel(context, this);
+        why->setObjectName("context");
+        why->setWordWrap(true);
+        why->setStyleSheet("QLabel { color: #e0a030; font-weight: bold; padding: 4px 0; }");
+        v->addWidget(why);
+    }
+    auto* intro = new QLabel(
+        "EODHD publishes intraday history hours after the market trades (for crypto, its 1-minute bars end at midnight UTC). "
+        "Until then these free sources fill the gap in charts, indicators and triggers with 1-minute bars, marked in the chart "
+        "header and replaced by EODHD's own bars once published. The newest minutes still come from the live stream or EODHD's "
+        "delayed quotes. Keys are kept in Windows Credential Manager, never in files or logs.",
+        this);
+    intro->setWordWrap(true);
+    v->addWidget(intro);
+    auto* split = new QHBoxLayout;
+    list_ = new QListWidget(this);
+    list_->setMinimumWidth(240);
+    list_->setMaximumWidth(300);
+    split->addWidget(list_);
+    auto* scroll = new QScrollArea(this);
+    scroll->setWidgetResizable(true);
+    detail_ = new QWidget(scroll);
+    detail_->setLayout(new QVBoxLayout);
+    scroll->setWidget(detail_);
+    split->addWidget(scroll, 1);
+    v->addLayout(split, 1);
+    auto* bb = new QDialogButtonBox(QDialogButtonBox::Close, this);
+    connect(bb, &QDialogButtonBox::rejected, this, &QDialog::reject);
+    v->addWidget(bb);
+    connect(list_, &QListWidget::currentRowChanged, this, [this](int row) {
+        if (row < 0) return;
+        show_source(list_->item(row)->data(Qt::UserRole).toString());
+    });
+    refresh_list();
+    select(focus_id.isEmpty() && list_->count() ? list_->item(0)->data(Qt::UserRole).toString() : focus_id);
+}
+
+void DataSourcesDialog::refresh_list() {
+    const QString keep = current_;
+    list_->blockSignals(true);
+    list_->clear();
+    if (ctx_.sources)
+        for (const auto& s : ctx_.sources->sources()) {
+            auto* it = new QListWidgetItem(s->info().name + "  -  " + source_state_text(*ctx_.sources, *s), list_);
+            it->setData(Qt::UserRole, s->info().id);
+            it->setToolTip(s->info().covers);
+        }
+    auto* more = new QListWidgetItem("Not used yet (other free sources)", list_);
+    more->setData(Qt::UserRole, QString("planned"));
+    for (int i = 0; i < list_->count(); ++i)
+        if (list_->item(i)->data(Qt::UserRole).toString() == keep) list_->setCurrentRow(i);
+    list_->blockSignals(false);
+}
+
+void DataSourcesDialog::select(const QString& id) {
+    for (int i = 0; i < list_->count(); ++i)
+        if (list_->item(i)->data(Qt::UserRole).toString() == id) {
+            list_->blockSignals(true);
+            list_->setCurrentRow(i);
+            list_->blockSignals(false);
+            show_source(id);
+            return;
+        }
+}
+
+QString DataSourcesDialog::selected() const { return current_; }
+
+QString DataSourcesDialog::detail_text() const {
+    QStringList t;
+    for (auto* l : detail_->findChildren<QLabel*>())
+        if (!l->text().isEmpty()) t << l->text();
+    return t.join("\n");
+}
+
+void DataSourcesDialog::show_source(const QString& id) {
+    current_ = id;
+    auto* lay = static_cast<QVBoxLayout*>(detail_->layout());
+    while (auto* item = lay->takeAt(0)) {
+        if (auto* w = item->widget()) {
+            w->hide();
+            w->deleteLater();
+        }
+        delete item;
+    }
+    auto label = [&](const QString& html) {
+        auto* l = new QLabel(html, detail_);
+        l->setWordWrap(true);
+        l->setTextFormat(Qt::RichText);
+        l->setOpenExternalLinks(true);
+        l->setTextInteractionFlags(Qt::TextBrowserInteraction);
+        lay->addWidget(l);
+        return l;
+    };
+    if (id == "planned") {
+        label("<b>Other free sources (not used yet)</b>");
+        for (const auto& p : sources::planned_sources())
+            label(QString("<b>%1</b> - %2<br>%3<br><a href=\"%4\">%4</a>")
+                      .arg(p.name.toHtmlEscaped(), p.covers.toHtmlEscaped(), p.why.toHtmlEscaped(), p.url));
+        lay->addStretch(1);
+        return;
+    }
+    const sources::Source* s = ctx_.sources ? ctx_.sources->find(id) : nullptr;
+    if (!s) {
+        lay->addStretch(1);
+        return;
+    }
+    auto& m = *ctx_.sources;
+    const auto& i = s->info();
+    label(QString("<h3 style='margin:0'>%1</h3><i>%2</i> - %3")
+              .arg(i.name.toHtmlEscaped(), i.kind.toHtmlEscaped(), source_state_text(m, *s).toHtmlEscaped()));
+    if (const QString e = m.last_error(id); !e.isEmpty())
+        label("<span style='color:#e05050'>Last problem: " + e.toHtmlEscaped() + "</span>");
+    auto row = [](const QString& k, const QString& val) { return "<p><b>" + k + "</b><br>" + val.toHtmlEscaped() + "</p>"; };
+    label(row("Covers", i.covers) + row("Data", i.data) + row("Account / key", i.access) + row("Limits", i.limits) +
+          row("Terms", i.terms) +
+          QString("<p><a href=\"%1\">%2</a> &nbsp;&middot;&nbsp; <a href=\"%3\">API documentation</a></p>")
+              .arg(i.signup_url, i.fields.isEmpty() ? QString("Website") : QString("Sign up / get a key"), i.docs_url));
+    if (!i.steps.isEmpty()) {
+        QString st = "<b>How to get the key</b><ol style='margin-top:2px'>";
+        for (const auto& x : i.steps) st += "<li>" + x.toHtmlEscaped() + "</li>";
+        label(st + "</ol>");
+    }
+    auto* use = new QCheckBox("Use this source to fill gaps", detail_);
+    use->setObjectName("use");
+    use->setChecked(m.enabled(id));
+    connect(use, &QCheckBox::toggled, this, [this, id](bool on) {
+        ctx_.sources->set_enabled(id, on);
+        refresh_list();
+    });
+    lay->addWidget(use);
+    auto* sug = new QCheckBox("Ask for its key when EODHD has no data for a chart it could fill", detail_);
+    sug->setChecked(m.suggest(id));
+    connect(sug, &QCheckBox::toggled, this, [this, id](bool on) { ctx_.sources->set_suggest(id, on); });
+    lay->addWidget(sug);
+    if (!i.fields.isEmpty()) {
+        auto* box = new QGroupBox("Key", detail_);
+        auto* form = new QFormLayout(box);
+        QVector<QPair<sources::Field, QLineEdit*>> edits;
+        for (const auto& f : i.fields) {
+            auto* e = new QLineEdit(box);
+            e->setObjectName("field_" + f.key);
+            const bool saved = m.has_credential(id, f.key);
+            if (f.secret) {
+                e->setEchoMode(QLineEdit::Password);
+                e->setPlaceholderText(saved ? "saved (hidden) - type to replace" : f.hint);
+            } else {
+                e->setText(saved ? m.saved_credential(id, f.key) : QString());
+                e->setPlaceholderText(f.hint);
+            }
+            auto* fl = new QLabel(f.label + (f.optional ? "" : " *"), box);
+            if (!f.optional && !saved) fl->setStyleSheet("color: #e05050;");
+            form->addRow(fl, e);
+            edits.push_back({f, e});
+        }
+        auto* result = new QLabel(box);
+        result->setWordWrap(true);
+        auto* btns = new QHBoxLayout;
+        auto* test = new QPushButton("Test", box);
+        auto* save = new QPushButton("Save", box);
+        auto* remove = new QPushButton("Remove key", box);
+        btns->addWidget(test);
+        btns->addWidget(save);
+        btns->addWidget(remove);
+        btns->addStretch(1);
+        form->addRow(btns);
+        form->addRow(result);
+        auto* mgr = &m;
+        auto typed = [edits, mgr, id] {
+            QHash<QString, QString> c;
+            for (const auto& [f, e] : edits)
+                c.insert(f.key, e->text().trimmed().isEmpty() ? mgr->saved_credential(id, f.key) : e->text().trimmed());
+            return c;
+        };
+        connect(test, &QPushButton::clicked, this, [this, id, typed, result] {
+            result->setText("Testing...");
+            QPointer<QLabel> r(result);
+            ctx_.sources->test(id, typed(), [r](bool ok, const QString& msg) {
+                if (r) r->setText(QString("<span style='color:%1'>%2</span>").arg(ok ? "#50c050" : "#e05050", msg.toHtmlEscaped()));
+            });
+        });
+        connect(save, &QPushButton::clicked, this, [this, id, edits, result] {
+            bool ok = true;
+            for (const auto& [f, e] : edits)
+                if (!e->text().trimmed().isEmpty() || (!f.secret && f.optional)) ok = ctx_.sources->set_credential(id, f.key, e->text()) && ok;
+            if (!ctx_.sources->enabled(id)) ctx_.sources->set_enabled(id, true);
+            result->setText(ok ? "Saved. Close this window to fill the gap; other charts use it from their next refresh."
+                               : "Could not save to Credential Manager.");
+            refresh_list();
+            QTimer::singleShot(1500, this, [this, id] {
+                if (current_ == id) show_source(id);
+            });
+        });
+        connect(remove, &QPushButton::clicked, this, [this, id, edits] {
+            if (QMessageBox::question(this, "Remove key",
+                                      "Remove the saved key for " + ctx_.sources->find(id)->info().name + " from Credential Manager?") !=
+                QMessageBox::Yes)
+                return;
+            for (const auto& [f, e] : edits) ctx_.sources->set_credential(id, f.key, QString());
+            refresh_list();
+            QTimer::singleShot(0, this, [this, id] { show_source(id); });
+        });
+        lay->addWidget(box);
+    }
+    lay->addStretch(1);
 }
 
 }  // namespace swa::ui

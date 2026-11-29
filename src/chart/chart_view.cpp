@@ -181,6 +181,14 @@ QVector<ChartView::DataGap> ChartView::data_gaps() const {
     return out;
 }
 
+std::optional<ChartView::DataGap> ChartView::gap_at(const QPoint& p) const {
+    if (bars_.isEmpty() || p.x() >= width() - axis_w_) return std::nullopt;
+    const int i = int(std::lround(index_at(p.x())));
+    for (const auto& g : data_gaps())
+        if (i >= g.first && i <= g.last) return g;
+    return std::nullopt;
+}
+
 void ChartView::render_gaps(QPainter& p) {
     if (panes_.isEmpty() || bars_.isEmpty()) return;
     const auto [first, last] = visible_range();
@@ -194,6 +202,13 @@ void ChartView::render_gaps(QPainter& p) {
     const QFontMetrics fm(f);
     const QRect plot_area(panes_.front().plot.left(), top, panes_.front().plot.width(), bottom - top);
     p.setClipRect(plot_area);
+    // The session summary goes on the widest unpublished gap that it describes (one starting before
+    // the snapshot), where its label has room.
+    const auto& so = series_ ? series_->session_so_far : BarSeries::SessionSoFar{};
+    const DataGap* summary_gap = nullptr;
+    if (so.valid)
+        for (const auto& g : gaps)
+            if (g.pending && g.from <= so.time && (!summary_gap || g.last - g.first > summary_gap->last - summary_gap->first)) summary_gap = &g;
     for (const auto& g : gaps) {
         if (g.last < first || g.first > last) continue;
         // Missing data: grey hatching; not yet published: amber hatching.
@@ -213,7 +228,12 @@ void ChartView::render_gaps(QPainter& p) {
         const QString span = mins >= 2880 ? QString("%1 trading days").arg(mins / 1440)
                              : mins >= 60 ? QString("%1 h %2 m").arg(mins / 60).arg(mins % 60, 2, 10, QChar('0'))
                                           : QString("%1 min").arg(mins);
-        const QString text = (g.pending ? "Not yet published by EODHD: " : "No data from EODHD: ") + span;
+        QString text = (g.pending ? "Not yet published by EODHD: " : "No data from EODHD: ") + span;
+        // What the delayed feed says about the session so far.
+        if (&g == summary_gap)
+            text += QString("  ·  session so far (delayed): O %1  H %2  L %3  last %4 at %5")
+                        .arg(format_price(so.open, decimals_), format_price(so.high, decimals_), format_price(so.low, decimals_),
+                             format_price(so.last, decimals_), QDateTime::fromMSecsSinceEpoch(so.time).toString("HH:mm"));
         // The label goes in the middle of the band's visible part, below the legends; a band too
         // narrow for it has none (the header explains the slot under the crosshair).
         const double vis0 = std::max(x0, double(plot_area.left())), vis1 = std::min(x1, double(plot_area.right()));
@@ -1610,7 +1630,10 @@ void ChartView::render_overlay(QPainter& p) {
         // Bars built from the live feed: the stream carries only part of the market's trades, so
         // their volume is not comparable with EODHD's history bars.
         const bool live_bar = series_ && time_axis_ && !series_->tail.isEmpty() && idx >= series_->count() - series_->tail.size();
-        if (live_bar) ohlc += "  (live: stream volume)";
+        if (b.status & kBarDelayed) ohlc += "  (delayed: EODHD Live (Delayed) quotes)";
+        else if (const int alt = alt_source_index(b.status); alt > 0)
+            ohlc += "  (gap filled from " + alt_source_name(alt) + " 1-minute bars until EODHD publishes)";
+        else if (live_bar) ohlc += "  (live: stream volume)";
         else if (is_provisional(b)) ohlc += "  (provisional)";
         if (b.status & kBarAuction) ohlc += "  (closing auction)";
         if (b.status & kBarExtended) ohlc += "  (extended hours)";

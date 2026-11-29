@@ -95,15 +95,33 @@ Valuation compute(const QVector<store::TxnRow>& txns, const EngineOptions& opt, 
             p.units *= r;
             continue;
         }
-        const double gross_major = t.units * t.price * mf;
-        const double fee_major = t.fee * fx::major_factor(t.fee_currency.isEmpty() ? t.currency : t.fee_currency);
-        const double rate = txn_fx(t, t.currency) / mf;  // major -> base
+        // Price, total and fee are in the transaction currency (what was paid or received). Rows
+        // without one are in the instrument currency, with the fee in its own (legacy) fee currency.
+        const QString tccy = t.txn_currency.isEmpty() ? t.currency : t.txn_currency;
+        const QString tmajor = fx::major_of(tccy);
+        const double tf = fx::major_factor(tccy);
+        const double gross_t = t.units * t.price * tf;  // transaction currency, major units
+        const double fee_t = t.txn_currency.isEmpty() ? t.fee * fx::major_factor(t.fee_currency.isEmpty() ? t.currency : t.fee_currency)
+                                                      : t.fee * tf;
+        // Transaction currency (major) -> base; and -> the instrument's major currency for its cost.
+        const double rate = txn_fx(t, tccy) / tf;
+        double to_inst = 1.0;
+        if (tmajor != major) {
+            const double r = fx_at(tccy, t.currency, t.date);  // instrument units per transaction unit
+            if (std::isfinite(r)) {
+                to_inst = r / tf * mf;
+            } else {
+                to_inst = kNaN;
+                sum.fx_missing = true;
+            }
+        }
+        auto in_inst = [&](double x) { return std::isfinite(to_inst) ? x * to_inst : 0.0; };
         if (t.type == "buy") {
-            sum.cash_by_currency[major] -= gross_major + fee_major;
-            const double cost_major = gross_major + (opt.include_fees ? fee_major : 0.0);
-            Lot lot{t.date, t.units, cost_major, std::isfinite(rate) ? cost_major * rate : 0.0};
-            if (!opt.include_fees && std::isfinite(rate)) sum.fees += fee_major * rate;
-            if (opt.include_fees && std::isfinite(rate)) sum.fees += fee_major * rate;
+            sum.cash_by_currency[tmajor] -= gross_t + fee_t;
+            const double cost_t = gross_t + (opt.include_fees ? fee_t : 0.0);
+            const double cost_major = in_inst(cost_t);
+            Lot lot{t.date, t.units, cost_major, std::isfinite(rate) ? cost_t * rate : 0.0};
+            if (std::isfinite(rate)) sum.fees += fee_t * rate;
             if (opt.fifo || p.lots.isEmpty()) {
                 p.lots.push_back(lot);
             } else {
@@ -114,10 +132,10 @@ Valuation compute(const QVector<store::TxnRow>& txns, const EngineOptions& opt, 
             }
             p.units += t.units;
         } else if (t.type == "sell") {
-            sum.cash_by_currency[major] += gross_major - fee_major;
-            const double proceeds_major = gross_major - (opt.include_fees ? fee_major : 0.0);
-            const double proceeds_base = std::isfinite(rate) ? proceeds_major * rate : 0.0;
-            if (std::isfinite(rate)) sum.fees += fee_major * rate;
+            sum.cash_by_currency[tmajor] += gross_t - fee_t;
+            const double proceeds_t = gross_t - (opt.include_fees ? fee_t : 0.0);
+            const double proceeds_base = std::isfinite(rate) ? proceeds_t * rate : 0.0;
+            if (std::isfinite(rate)) sum.fees += fee_t * rate;
             double remaining = t.units, matched_base = 0, matched_major = 0;
             while (remaining > 1e-12 && !p.lots.isEmpty()) {
                 Lot& lot = p.lots.front();
@@ -223,7 +241,9 @@ void PortfolioService::load() {
         p.name = "My portfolio";
         p.base_currency = fx_.base_currency();
         p.id = user_.save_portfolio(p);
+        if (p.id <= 0) qWarning() << "portfolio: could not create the default portfolio (see the database error above)";
         ps = user_.portfolios();
+        if (ps.isEmpty()) return;
     }
     p_ = ps.front();
     txns_ = user_.transactions(p_.id);
@@ -243,11 +263,13 @@ void PortfolioService::save_settings(const store::PortfolioRow& p) {
 }
 
 QString PortfolioService::add(store::TxnRow t) {
+    if (p_.id == 0) load();  // there is always a portfolio to add to
     t.portfolio_id = p_.id;
     EngineOptions o{p_.base_currency, p_.method != "average", p_.include_fees, p_.allow_short};
     const QString err = validate(txns_, t, o);
     if (!err.isEmpty()) return err;
     t.id = user_.save_transaction(t);
+    if (t.id <= 0) return "The transaction could not be saved (see the log for the database error).";
     txns_ = user_.transactions(p_.id);
     for (auto& x : txns_)
         if (!x.symbol.isEmpty())
@@ -261,7 +283,7 @@ QString PortfolioService::update(const store::TxnRow& t) {
     EngineOptions o{p_.base_currency, p_.method != "average", p_.include_fees, p_.allow_short};
     const QString err = validate(txns_, t, o);
     if (!err.isEmpty()) return err;
-    user_.save_transaction(t);
+    if (user_.save_transaction(t) <= 0) return "The transaction could not be saved (see the log for the database error).";
     txns_ = user_.transactions(p_.id);
     watch_instruments();
     recompute();
@@ -308,7 +330,9 @@ void PortfolioService::watch_instruments() {
     watched_ = want;
     for (const auto& c : ccys)
         if (!currencies_.contains(c)) fx_.need(c);
-    currencies_.unite(ccys);
+    for (const auto& c : currencies_)
+        if (!ccys.contains(c)) fx_.release(c);  // no longer held: its FX rate is not needed
+    currencies_ = ccys;
 }
 
 void PortfolioService::recompute() {

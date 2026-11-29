@@ -16,6 +16,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
 
 #include <trading/data/market_data.hpp>
 #include <trading/time/session.hpp>
@@ -81,6 +82,22 @@ public:
     void set_intraday_available(bool on) { intraday_available_ = on; }
     bool intraday_available() const { return intraday_available_; }
     void set_converter(Converter c, LiveRate r);
+    // Called (from a worker thread) when an open intraday series has a gap in its recent past that
+    // EODHD has not published yet: another source may fill [from, to) with 1-minute bars.
+    using GapFiller = std::function<void(const Instrument& in, Millis from, Millis to)>;
+    void set_gap_filler(GapFiller f) { gap_filler_ = std::move(f); }
+    // Free sources come before EODHD calls: from this time on (0 = none) an intraday 1-minute range is
+    // asked of the gap filler instead of EODHD. Called from worker threads.
+    using FreeWindow = std::function<Millis(const Instrument& in, Millis now)>;
+    void set_free_window(FreeWindow f) { free_window_ = std::move(f); }
+    // Rebuilds the open series of an instrument from the store (new bars arrived), without fetching.
+    void rebuild_instrument(InstrumentId id);
+    // Loads the open series of an instrument again (fetching what is missing).
+    void reload_instrument(InstrumentId id);
+    // EODHD publishes a day's intraday bars hours after it ends (crypto: the previous UTC day is complete
+    // by the morning; shares: 2-3 hours after the close). Before the returned time its 1-minute data is
+    // taken as published: the start of the UTC day, from 02:00 UTC.
+    static Millis eodhd_published_until(Millis now);
 
     // Opens (or keeps open) a series: returns the current snapshot (possibly empty) and loads
     // the default lookback in the background. Thread-safe.
@@ -89,6 +106,7 @@ public:
     void close(const SeriesKey& key);
     void extend_back(const SeriesKey& key);
     void reload(const SeriesKey& key);
+    BarSeries::SessionSoFar session_so_far(InstrumentId id) const;
     // Rebuilds every open series of an exchange (its trading calendar changed).
     void reload_exchange(const QString& exchange);
     // Synchronous read of a fully-built series from the store only (no network); worker threads.
@@ -126,6 +144,16 @@ private:
     };
     void schedule_load(const SeriesKey& key, int priority);
     void load(const SeriesKey& key, int priority);
+    // Where the series' recent gap starts (0 = none worth asking the free sources about).
+    Millis recent_gap_start(const Instrument& in, const BarSeriesPtr& s);
+    GapFiller gap_filler_;
+    FreeWindow free_window_;
+    // Free sources' bars on days EODHD has published are replaced by EODHD's own (sources differ slightly).
+    // Returns the time up to which EODHD was asked (0 = no request).
+    Millis backfill_from_eodhd(const SeriesKey& key, const Instrument& in, int priority);
+    // Up to here (a UTC day boundary) EODHD's data has replaced the free sources' bars; 0 = not yet.
+    Millis eodhd_backfilled_until(const Instrument& in, Millis now);
+    QHash<InstrumentId, Millis> backfill_tried_;  // last attempt per instrument (guarded by m_)
     BarSeriesPtr build(const SeriesKey& key, Millis from, const Instrument& in, QString* notice_out);
     // Resolutions EODHD returned nothing for on this symbol (source_bit mask, remembered 30 days).
     int unavailable_sources(const Instrument& in);
@@ -149,6 +177,8 @@ private:
     std::map<InstrumentId, hub::Subscription> live_subs_;
     QHash<InstrumentId, Instrument> instruments_;
     QHash<InstrumentId, QSet<QString>> splits_fetched_;
+    mutable std::mutex session_m_;
+    QHash<InstrumentId, BarSeries::SessionSoFar> session_;
     QTimer refresh_;
     std::atomic<quint64> revision_{1};
 };
@@ -170,6 +200,35 @@ private:
     std::mutex m_;
     std::map<InstrumentId, hub::Subscription> subs_;
     QHash<InstrumentId, BarRec> current_;
+};
+
+// Builds 1-minute bars from EODHD's Live (Delayed) snapshots (design §5.4). A snapshot holds the
+// session's open, high, low and volume so far and the latest delayed price with its time, refreshed
+// about once a minute. Between two snapshots of a session: open = the earlier price, close = the
+// later one, high / low take any new session extreme, volume = the change in session volume
+// (none for crypto, whose volume is a rolling 24 hours). The first snapshot of a session gives a
+// full bar only within 2 minutes of the open (else a single price). Bars are provisional and
+// delayed, written to the store (EODHD's history replaces them) and published like live minutes,
+// with the session snapshot itself (today's daily bar, and what a gap can still say).
+class DelayedBarBuilder : public QObject {
+    Q_OBJECT
+public:
+    struct Snapshot {
+        Millis time{0};
+        double open{kNaN}, high{kNaN}, low{kNaN}, close{kNaN}, volume{kNaN};
+    };
+    DelayedBarBuilder(hub::DataHub& hub, store::MarketStore& store, market::MarketCalendar& calendar, QObject* parent = nullptr);
+    // The minute bar made from this snapshot, if any (also stored and published). With make_bars
+    // false only the session snapshot is published (a streamed symbol's gap: the stream makes bars).
+    std::optional<BarRec> add(InstrumentId id, const QString& exchange, const Snapshot& s, bool make_bars = true);
+
+private:
+    hub::DataHub& hub_;
+    store::MarketStore& store_;
+    market::MarketCalendar& cal_;
+    std::mutex m_;
+    QHash<InstrumentId, Snapshot> prev_;
+    QHash<InstrumentId, BarRec> cur_;
 };
 
 // ---------------------------------------------------------------- quotes for panels

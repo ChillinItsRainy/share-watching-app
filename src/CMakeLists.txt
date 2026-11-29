@@ -28,6 +28,8 @@ swa_module(swa_demo SOURCES demo/demo.cpp demo/demo.hpp DEPS swa_market Qt6::Con
 swa_module(swa_history SOURCES history/history.cpp history/transforms.cpp history/history.hpp history/transforms.hpp
   DEPS swa_market Qt6::Concurrent)
 swa_module(swa_fx SOURCES fx/fx.cpp fx/fx.hpp DEPS swa_history)
+# Other free market-data sources that fill intraday gaps (design section 5.8)
+swa_module(swa_sources SOURCES sources/sources.cpp sources/sources.hpp DEPS swa_store Qt6::Network)
 # L5
 swa_module(swa_indicators SOURCES indicators/indicators.cpp indicators/indicators.hpp DEPS swa_history)
 # L6
@@ -42,7 +44,7 @@ swa_module(swa_chart SOURCES chart/chart_types.cpp chart/chart_view.cpp chart/ch
 # L7
 swa_module(swa_ui SOURCES ui/dialogs.cpp ui/panels.cpp ui/chart_window.cpp ui/script_editor.cpp ui/main_window.cpp
   ui/app_context.hpp ui/dialogs.hpp ui/panels.hpp ui/chart_window.hpp ui/script_editor.hpp ui/main_window.hpp
-  DEPS swa_chart swa_indicators swa_scripting swa_portfolio swa_eodhd ads::qtadvanceddocking-qt6 Qt6::Widgets)
+  DEPS swa_chart swa_indicators swa_scripting swa_portfolio swa_eodhd swa_sources ads::qtadvanceddocking-qt6 Qt6::Widgets)
 # L8: composition root
 add_library(swa_app_lib STATIC app/live.cpp app/live.hpp)
 target_include_directories(swa_app_lib PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})

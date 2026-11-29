@@ -315,13 +315,51 @@ void RequestPlanner::dispatch(ApiRequest r) {
 
 // One line per answer: what was asked (without the key), the HTTP status, size and time, and for
 // failures the network error or the start of EODHD's message, so a log shows why data is missing.
+QString RequestPlanner::clip_body(const QByteArray& body, int keep) {
+    // Never the whole answer: logs stay small however much data a request returns.
+    int i = 0;
+    while (i < body.size() && std::isspace(static_cast<unsigned char>(body[i]))) ++i;
+    if (i < body.size() && body[i] == '[') {
+        // The first `keep` elements of a JSON list, found by bracket depth (strings respected).
+        QStringList shown;
+        int depth = 0, start = -1;
+        bool in_str = false, esc = false;
+        for (int k = i + 1; k < body.size() && shown.size() < keep && k < i + 64 * 1024; ++k) {
+            const char c = body[k];
+            if (in_str) {
+                if (esc) esc = false;
+                else if (c == '\\') esc = true;
+                else if (c == '"') in_str = false;
+                continue;
+            }
+            if (c == '"') in_str = true;
+            else if (c == '{' || c == '[') {
+                if (depth++ == 0) start = k;
+            } else if ((c == '}' || c == ']') && depth > 0 && --depth == 0 && start >= 0) {
+                QString e = QString::fromUtf8(body.mid(start, k - start + 1)).simplified();
+                if (e.size() > 160) e = e.left(157) + "...";
+                shown << e;
+            }
+        }
+        const qint64 records = body.count("},{") + (body.contains('{') ? 1 : 0);
+        QString out = "[" + shown.join(", ") + (records > shown.size() ? ", ..." : "") + "]";
+        if (records > shown.size()) out += QString(" [clipped: %1 records, %2 bytes]").arg(records).arg(body.size());
+        return out;
+    }
+    QString out = QString::fromUtf8(body.left(200)).simplified();
+    if (body.size() > 200) out += QString(" ... [clipped: %1 bytes]").arg(body.size());
+    return out;
+}
+
 void RequestPlanner::log_response(const QString& path, const HttpResponse& resp, qint64 ms) {
     if (resp.status == 200) {
-        qInfo().noquote() << "EODHD answer 200 for" << path << "-" << resp.body.size() << "bytes in" << ms << "ms";
+        // The account answer (/user) holds personal fields: its size only.
+        const QString sample = path == "user" ? QString() : " " + base::redact(clip_body(resp.body));
+        qInfo().noquote() << "EODHD answer 200 for" << path << "-" << resp.body.size() << "bytes in" << ms << "ms:" + sample;
         return;
     }
     QString why = resp.status == 0 ? "network error: " + (resp.error.isEmpty() ? QString("no reply") : resp.error)
-                                   : "body: " + QString::fromUtf8(resp.body.left(200)).simplified();
+                                   : "body: " + clip_body(resp.body);
     qWarning().noquote() << "EODHD answer" << resp.status << "for" << path << "in" << ms << "ms -" << base::redact(why);
 }
 
@@ -590,6 +628,22 @@ void EodhdClient::real_time(const QStringList& symbols, int priority, std::funct
     r.path = "real-time/" + symbols.front();
     if (symbols.size() > 1) r.query = {{"s", symbols.mid(1).join(',')}};
     r.cost = static_cast<int>(symbols.size());
+    r.priority = priority;
+    r.done = [cb](const HttpResponse& resp) {
+        if (resp.status != 200) {
+            cb({}, resp.error.isEmpty() ? QString("HTTP %1").arg(resp.status) : resp.error);
+            return;
+        }
+        cb(parse_real_time(resp.body), {});
+    };
+    p_.submit(std::move(r));
+}
+
+void EodhdClient::real_time_us_bulk(int priority, std::function<void(QVector<RealTimeQuote>, QString)> cb) {
+    ApiRequest r;
+    r.path = "real-time/AAPL.US";  // the path symbol is a placeholder with ex=US
+    r.query = {{"ex", "US"}};
+    r.cost = kUsBulkCost;
     r.priority = priority;
     r.done = [cb](const HttpResponse& resp) {
         if (resp.status != 200) {

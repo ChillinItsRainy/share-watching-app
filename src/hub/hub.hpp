@@ -40,6 +40,9 @@ struct LiveBar {
     InstrumentId instrument{0};
     BarRec bar;          // 1-minute, provisional
     bool closed{false};  // minute completed
+    // A Live (Delayed) session snapshot instead of a minute: bar holds the session's open, high, low,
+    // last price and volume so far (it sets today's daily bar; intraday charts keep it as a summary).
+    bool session{false};
 };
 struct FxRate {
     QString pair;  // e.g. "GBPUSD"
@@ -119,6 +122,14 @@ struct SnapshotTopic {
     static constexpr const char* kind = "snapshot";
     QString key() const { return QString::number(instrument); }
 };
+// A chart's request for gap snapshots: once per bar of `minutes`, 1 s after each bar should be complete.
+struct GapTopic {
+    using Payload = QuoteSnapshot;
+    InstrumentId instrument{0};
+    int minutes{1};
+    static constexpr const char* kind = "gap";
+    QString key() const { return QString::number(instrument) + ":" + QString::number(minutes); }
+};
 struct FeedStatusTopic {
     using Payload = FeedStatus;
     InstrumentId instrument{0};
@@ -164,7 +175,14 @@ public:
 };
 
 // Live-data demand priorities (design §5.3).
-enum DemandPriority : int { NoDemand = 0, ChartDemand = 1, FxDemand = 2, WatchlistDemand = 3, PortfolioDemand = 4 };
+enum DemandPriority : int { NoDemand = 0, ChartDemand = 1, FxDemand = 2, WatchlistDemand = 3, PortfolioDemand = 4,
+                            // Delayed only: polled through EODHD's Live (Delayed) API, never given a stream slot
+                            // (a chart window with Live off, or a symbol switched to Delayed in Live symbols).
+                            DelayedDemand = 5,
+                            // A chart with a gap EODHD has not published yet: a Live (Delayed) snapshot of the
+                            // session so far once per chart bar, even when the symbol streams (subscribed on
+                            // GapTopic, so it never changes the symbol's stream priority).
+                            GapFillDemand = 6 };
 
 namespace detail {
 struct Sub {

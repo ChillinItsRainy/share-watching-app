@@ -50,7 +50,8 @@ void EodhdSymbolProvider::exchange_symbols(const QString& exchange, std::functio
 EodhdLiveProvider::EodhdLiveProvider(hub::DataHub& hub, eodhd::EodhdClient& client, history::QuoteService& quotes,
                                      market::MarketCalendar* cal, QString ws_base, QObject* parent)
     : QObject(parent), hub_(hub), client_(client), quotes_(quotes), ws_(hub, std::move(ws_base)), alloc_(hub), cal_(cal) {
-    poll_.setInterval(60000);
+    poll_.setSingleShot(true);  // armed for the next symbol due (reschedule())
+    poll_.setTimerType(Qt::PreciseTimer);  // a coarse timer may fire up to 5% early, before the bar is there
     watch_.setInterval(30000);
     connect(&watch_, &QTimer::timeout, this, &EodhdLiveProvider::check_silent);
     if (cal_) watch_.start();
@@ -71,7 +72,11 @@ void EodhdLiveProvider::set_api_key(const QString& key) {
 }
 
 void EodhdLiveProvider::set_poll_seconds(int s) {
-    poll_.setInterval(std::max(15, s) * 1000);
+    period_s_ = std::max(60, s);
+    for (auto it = due_.begin(); it != due_.end(); ++it)
+        if (!gap_symbols_.contains(it.key()))
+            it.value() = next_poll_time(cal_, it.key(), qint64(period_s_) * 1000, false, QDateTime::currentMSecsSinceEpoch());
+    reschedule();
     publish_mode();
 }
 
@@ -135,7 +140,7 @@ void EodhdLiveProvider::publish_mode() {
     // The global feed line in the status bar; streams report their own state while in use.
     if (ws_on_) return;
     hub_.publish(hub::FeedStatusTopic{0},
-                 polling_on_ ? hub::FeedStatus{0, "delayed", QString("no real-time stream; delayed quotes every %1 s").arg(poll_.interval() / 1000), 15}
+                 polling_on_ ? hub::FeedStatus{0, "delayed", QString("no real-time stream; delayed quotes every %1 s").arg(period_s_), 15}
                              : hub::FeedStatus{0, "offline", "no real-time or delayed quotes on this EODHD plan; prices come from stored bars", 0});
 }
 
@@ -143,7 +148,11 @@ void EodhdLiveProvider::set_demands(const QVector<QPair<Instrument, int>>& instr
     last_instruments_ = instruments;
     last_fx_ = fx;
     QVector<eodhd::Demand> demands;
-    for (const auto& [in, p] : instruments) demands.push_back({in.id, in.symbol(), "trade", p});
+    QVector<QPair<Instrument, int>> delayed_only;  // never given a stream slot
+    for (const auto& [in, p] : instruments) {
+        if (p == hub::DelayedDemand) delayed_only.push_back({in, p});
+        else demands.push_back({in.id, in.symbol(), "trade", p});
+    }
     for (const auto& [pair, p] : fx) demands.push_back({0, pair, "fx", p});
     alloc_.update(demands);
     ws_.set_subscriptions(alloc_.live());
@@ -167,6 +176,12 @@ void EodhdLiveProvider::set_demands(const QVector<QPair<Instrument, int>>& instr
     }
     delayed_symbols_.clear();
     for (const auto& d : alloc_.delayed()) delayed_symbols_[d.kind == "fx" ? d.symbol + ".FOREX" : d.symbol] = d.instrument;
+    for (const auto& [in, p] : delayed_only) {
+        delayed_symbols_[in.symbol()] = in.id;
+        if (polling_on_)
+            hub_.publish(hub::FeedStatusTopic{in.id},
+                         hub::FeedStatus{in.id, "delayed", "EODHD Live (Delayed) quotes, polled every minute", in.exchange == "FOREX" ? 1 : 15});
+    }
     if (!polling_on_) {
         poll_.stop();
         for (const auto& d : alloc_.delayed())
@@ -175,41 +190,118 @@ void EodhdLiveProvider::set_demands(const QVector<QPair<Instrument, int>>& instr
                              hub::FeedStatus{d.instrument, "offline", "no quotes on this EODHD plan", 0});
         return;
     }
-    if (!delayed_symbols_.isEmpty() && !poll_.isActive()) {
-        poll_.start();
-        QTimer::singleShot(500, this, &EodhdLiveProvider::poll);
+    // A symbol new to polling is due now; one no longer polled is forgotten.
+    const qint64 now = QDateTime::currentMSecsSinceEpoch();
+    for (auto it = delayed_symbols_.begin(); it != delayed_symbols_.end(); ++it)
+        if (!due_.contains(it.key())) due_[it.key()] = now;
+    for (auto it = due_.begin(); it != due_.end();)
+        it = delayed_symbols_.contains(it.key()) || gap_symbols_.contains(it.key()) ? std::next(it) : due_.erase(it);
+    reschedule();
+}
+
+void EodhdLiveProvider::set_gap_fill(const QVector<QPair<Instrument, int>>& instruments) {
+    QHash<QString, Gap> next;
+    for (const auto& [in, minutes] : instruments) next[in.symbol()] = {in.id, std::max(1, minutes)};
+    const qint64 now = QDateTime::currentMSecsSinceEpoch();
+    for (auto it = next.begin(); it != next.end(); ++it)
+        if (!gap_symbols_.contains(it.key()) && !due_.contains(it.key())) due_[it.key()] = now;  // a new gap: its snapshot now
+    gap_symbols_ = next;
+    for (auto it = due_.begin(); it != due_.end();)
+        it = delayed_symbols_.contains(it.key()) || gap_symbols_.contains(it.key()) ? std::next(it) : due_.erase(it);
+    if (polling_on_) reschedule();
+}
+
+qint64 EodhdLiveProvider::next_poll_time(const market::MarketCalendar* cal, const QString& rest_symbol, qint64 period_ms,
+                                         bool session_anchored, qint64 t) {
+    const qint64 p = std::max<qint64>(60000, period_ms);
+    qint64 boundary = (t / p + 1) * p;  // clock-aligned
+    if (session_anchored && cal) {
+        const auto grid = cal->calendar(rest_symbol.section('.', -1), SessionMode::Regular);
+        if (const auto inst = grid.valid() ? grid.instance_at(t) : std::nullopt) {
+            boundary = inst->start + ((t - inst->start) / p + 1) * p;
+            if (boundary > inst->end) boundary = inst->end;  // the session's last (shorter) bar ends at the close
+        }
     }
-    if (delayed_symbols_.isEmpty()) poll_.stop();
+    return boundary + 1000;  // 1 s after the bar should be there
+}
+
+void EodhdLiveProvider::reschedule() {
+    if (!polling_on_ || due_.isEmpty()) {
+        poll_.stop();
+        return;
+    }
+    qint64 next = std::numeric_limits<qint64>::max();
+    for (const qint64 d : due_) next = std::min(next, d);
+    poll_.start(int(std::clamp<qint64>(next - QDateTime::currentMSecsSinceEpoch(), 0, 24LL * 3600000)));
+}
+
+bool EodhdLiveProvider::should_poll(const market::MarketCalendar* cal, const QString& rest_symbol, qint64 now) {
+    if (!cal) return true;
+    const QString exchange = rest_symbol.section('.', -1);
+    const auto open_now = cal->is_open(exchange, now);
+    if (!open_now.has_value()) return true;  // hours not known
+    return *open_now || cal->is_open(exchange, now - 20 * 60000).value_or(true);
 }
 
 void EodhdLiveProvider::poll() {
     if (!polling_on_) return;
-    QStringList all = delayed_symbols_.keys();
-    // Batch through s= (1 call per symbol), at most 20 symbols per request.
-    for (int i = 0; i < all.size(); i += 20) {
-        const QStringList batch = all.mid(i, 20);
-        auto map = delayed_symbols_;
-        client_.real_time(batch, eodhd::PanelRefresh, [this, map](QVector<eodhd::RealTimeQuote> qs, QString) {
-            for (const auto& q : qs) {
-                const InstrumentId id = map.value(q.code, -1);
-                if (q.code.endsWith(".FOREX")) {
-                    hub::FxRate r;
-                    r.pair = q.code.left(q.code.size() - 6);
-                    r.mid = q.close;
-                    r.bid = r.ask = q.close;
-                    r.time = q.time;
-                    r.source = "delayed";
-                    if (std::isfinite(r.mid)) hub_.publish(hub::FxTopic{r.pair}, r);
-                }
-                if (id > 0) {
-                    const int delay = q.time > 0 ? int((QDateTime::currentMSecsSinceEpoch() - q.time) / 60000) : 15;
-                    QMetaObject::invokeMethod(this, [this, id, q, delay] {
-                        quotes_.apply_delayed(id, q.open, q.high, q.low, q.close, q.volume, q.previous_close, q.time, delay);
-                    });
-                }
-            }
-        });
+    const qint64 now = QDateTime::currentMSecsSinceEpoch();
+    // Due symbols: delayed ones every period (each minute at :01 by default); gap snapshots once per
+    // chart bar, 1 s after it should be there. Closed markets are skipped (and cost nothing).
+    QStringList due;
+    QSet<QString> summary_only;
+    QHash<QString, InstrumentId> ids;
+    for (auto it = due_.begin(); it != due_.end(); ++it) {
+        if (it.value() > now + 20) continue;  // not due yet (the timer fires on time, to the millisecond)
+        const QString& sym = it.key();
+        const bool delayed = delayed_symbols_.contains(sym);
+        const auto gap = gap_symbols_.value(sym);
+        it.value() = delayed ? next_poll_time(cal_, sym, qint64(period_s_) * 1000, false, now)
+                             : next_poll_time(cal_, sym, qint64(gap.minutes) * 60000, true, now);
+        if (!should_poll(cal_, sym, now)) continue;
+        due << sym;
+        ids[sym] = delayed ? delayed_symbols_.value(sym) : gap.id;
+        if (!delayed) summary_only.insert(sym);
     }
+    due.sort();
+    last_polled_ = due;
+    reschedule();
+    if (due.isEmpty()) return;
+    auto handle = [this, ids, summary_only](QVector<eodhd::RealTimeQuote> qs, QString) {
+        for (const auto& q : qs) {
+            if (!ids.contains(q.code)) continue;  // a bulk answer holds every US share
+            const InstrumentId id = ids.value(q.code, -1);
+            if (q.code.endsWith(".FOREX")) {
+                hub::FxRate r;
+                r.pair = q.code.left(q.code.size() - 6);
+                r.mid = q.close;
+                r.bid = r.ask = q.close;
+                r.time = q.time;
+                r.source = "delayed";
+                if (std::isfinite(r.mid)) hub_.publish(hub::FxTopic{r.pair}, r);
+            }
+            if (id > 0) {
+                const int delay = q.time > 0 ? int((QDateTime::currentMSecsSinceEpoch() - q.time) / 60000) : 15;
+                const bool summary = summary_only.contains(q.code);
+                QMetaObject::invokeMethod(this, [this, id, q, delay, summary] {
+                    // A streamed symbol's gap snapshot only describes the session: its quotes come from the stream.
+                    if (!summary) quotes_.apply_delayed(id, q.open, q.high, q.low, q.close, q.volume, q.previous_close, q.time, delay);
+                    // The same snapshot extends charts, indicators and triggers with delayed bars.
+                    if (delayed_builder_)
+                        delayed_builder_->add(id, q.code.section('.', -1), {q.time, q.open, q.high, q.low, q.close, q.volume}, !summary);
+                });
+            }
+        }
+    };
+    // EODHD charges 1 call per symbol however they are grouped (s= saves requests, not calls); the
+    // US bulk quote costs 100 calls for every US share, so it is used only when it is cheaper.
+    QStringList singles;
+    QStringList us;
+    for (const auto& sym : due) (sym.endsWith(".US") ? us : singles) << sym;
+    if (use_us_bulk(us.size())) client_.real_time_us_bulk(eodhd::PanelRefresh, handle);
+    else singles += us;
+    singles.sort();
+    for (int i = 0; i < singles.size(); i += 20) client_.real_time(singles.mid(i, 20), eodhd::PanelRefresh, handle);
 }
 
 // ================================================================ plan monitor
@@ -403,6 +495,7 @@ void ExchangeDetailsLoader::fetch(const QString& exchange) {
 }
 
 void LiveCoordinator::apply() {
+    QHash<InstrumentId, int> gap;  // instrument -> chart interval in minutes
     QHash<InstrumentId, int> inst;
     QHash<QString, int> fx;
     QHash<QString, QStringList> users;  // LiveSymbol name -> who wants it
@@ -413,6 +506,11 @@ void LiveCoordinator::apply() {
             auto& p = fx[key];
             p = p == 0 ? it.value() : std::min(p, it.value());
             users["fx:" + key] << hub_.demand_users(kind, key);
+        } else if (kind == hub::GapTopic::kind) {
+            // A chart's gap snapshots, once per bar: the smallest interval wins. Not a live-feed demand.
+            const InstrumentId id = key.section(':', 0, 0).toLongLong();
+            const int minutes = std::max(1, key.section(':', 1).toInt());
+            if (id > 0) gap[id] = gap.contains(id) ? std::min(gap[id], minutes) : minutes;
         } else {
             const InstrumentId id = key.toLongLong();
             if (id <= 0) continue;
@@ -428,21 +526,16 @@ void LiveCoordinator::apply() {
     QSet<InstrumentId> now, held;
     for (auto it = inst.begin(); it != inst.end(); ++it) {
         if (auto in = master_.by_id(it.key())) {
-            if (muted_.contains(in->symbol())) {
-                held.insert(it.key());  // switched off: nothing is streamed or polled for it
-                continue;
-            }
-            list.push_back({*in, it.value()});
+            // Switched to Delayed in Live symbols: no stream slot, the delayed feed instead.
+            const bool delayed = muted_.contains(in->symbol());
+            if (delayed) held.insert(it.key());
+            list.push_back({*in, delayed ? int(hub::DelayedDemand) : it.value()});
             now.insert(it.key());
         }
     }
     QVector<QPair<QString, int>> fx_list;
     for (auto it = fx.begin(); it != fx.end(); ++it)
         if (!muted_.contains("fx:" + it.key())) fx_list.push_back({it.key(), it.value()});
-    // Switched-off symbols say so wherever their feed state is shown.
-    for (auto id : held)
-        if (!muted_ids_.contains(id))
-            hub_.publish(hub::FeedStatusTopic{id}, hub::FeedStatus{id, "off", "Live updates switched off in the Live symbols panel", 0});
     muted_ids_ = held;
     // The Live symbols panel: everything wanted live, plus switched-off symbols nothing wants now.
     QVector<hub::LiveSymbol> rows;
@@ -467,6 +560,10 @@ void LiveCoordinator::apply() {
         if (!now.contains(id)) builder_.untrack(id);
     tracked_ = now;
     if (provider_) provider_->set_demands(list, fx_list);
+    QVector<QPair<Instrument, int>> gap_list;
+    for (auto it = gap.begin(); it != gap.end(); ++it)
+        if (auto in = master_.by_id(it.key())) gap_list.push_back({*in, it.value()});
+    if (provider_) provider_->set_gap_fill(gap_list);
 }
 
 }  // namespace swa::app

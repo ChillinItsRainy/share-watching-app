@@ -4,10 +4,12 @@
 #include <QApplication>
 #include <QCommandLineParser>
 #include <QCryptographicHash>
+#include <QDateTime>
 #include <QDir>
 #include <QElapsedTimer>
 #include <QFileInfo>
 #include <QMessageBox>
+#include <QPointer>
 #include <QProcessEnvironment>
 #include <QScreen>
 #include <QSslSocket>
@@ -21,6 +23,7 @@
 #include "base/base.hpp"
 #include "demo/demo.hpp"
 #include "eodhd/eodhd.hpp"
+#include "sources/sources.hpp"
 #include "fx/fx.hpp"
 #include "history/history.hpp"
 #include "hub/hub.hpp"
@@ -149,6 +152,12 @@ int main(int argc, char** argv) {
     fx.set_base_currency(user->setting("base_currency", fx.base_currency()).toString());
     fx.set_stale_after(user->setting("fx_stale_seconds", 120).toInt());
     history.set_converter(fx.converter(), fx.live_rate_fn());
+    // Other free sources fill the intraday gap EODHD has not published yet (Tools > Data sources).
+    sources::SourceManager data_sources(*market_db, user.get());
+    QObject::connect(&data_sources, &sources::SourceManager::filled, &history,
+                     [&history](InstrumentId id, int, const QString&) { history.rebuild_instrument(id); });
+    // No free source answered: load again, from EODHD this time.
+    QObject::connect(&data_sources, &sources::SourceManager::fill_failed, &history, [&history](InstrumentId id) { history.reload_instrument(id); });
 
     // Providers --------------------------------------------------------------------------
     std::unique_ptr<demo::DemoMarket> demo_market;
@@ -159,6 +168,7 @@ int main(int argc, char** argv) {
     std::unique_ptr<app::EodhdLiveProvider> eod_live;
     std::unique_ptr<app::PlanMonitor> plan;
     std::unique_ptr<app::ExchangeDetailsLoader> exchange_details;
+    std::unique_ptr<history::DelayedBarBuilder> delayed_bars;
     market::ILiveProvider* live_provider = nullptr;
     if (demo) {
         demo_market = std::make_unique<demo::DemoMarket>(hub, calendar);
@@ -185,6 +195,8 @@ int main(int argc, char** argv) {
         eod_history = std::make_unique<app::EodhdHistoryProvider>(*client, calendar);
         eod_symbols = std::make_unique<app::EodhdSymbolProvider>(*client);
         eod_live = std::make_unique<app::EodhdLiveProvider>(hub, *client, quotes, &calendar);
+        delayed_bars = std::make_unique<history::DelayedBarBuilder>(hub, *market_db, calendar);
+        eod_live->set_delayed_builder(delayed_bars.get());
         eod_live->set_api_key(api_key);
         eod_live->set_slots(user->setting("ws_slots", 50).toInt());
         eod_live->set_poll_seconds(user->setting("poll_seconds", 60).toInt());
@@ -260,6 +272,26 @@ int main(int argc, char** argv) {
 
     portfolio::PortfolioService portfolio(*user, *market_db, master, fx, quotes, hub);
     portfolio.setProperty("swaLiveUser", "Portfolio");
+    portfolio.load();  // the saved portfolio (a default "My portfolio" the first time) and its transactions
+
+    // Cache retention (design §6.3): 1-minute bars are kept 400 days and 5-minute bars 3 years
+    // (settings retention_1m_days / retention_5m_days); hourly and daily bars are kept. Pruned ranges
+    // lose their coverage too, so they are fetched again if a chart needs them. Runs 30 s after
+    // start-up and then daily.
+    auto prune_cache = [&market_db, &user] {
+        const qint64 now = QDateTime::currentMSecsSinceEpoch(), day = 86400000LL;
+        const int m1 = std::max(30, user->setting("retention_1m_days", 400).toInt());
+        const int m5 = std::max(30, user->setting("retention_5m_days", 1095).toInt());
+        market_db->prune(SourceInterval::M1, now - m1 * day);
+        market_db->prune(SourceInterval::M5, now - m5 * day);
+        qInfo().noquote() << "Cache retention applied: 1-minute bars older than" << m1 << "days and 5-minute bars older than" << m5
+                          << "days removed";
+    };
+    QTimer::singleShot(30000, &app, prune_cache);
+    auto* daily_prune = new QTimer(&app);
+    daily_prune->setInterval(24 * 3600 * 1000);
+    QObject::connect(daily_prune, &QTimer::timeout, &app, prune_cache);
+    daily_prune->start();
 
     ui::AppContext ctx;
     ctx.hub = &hub;
@@ -277,6 +309,15 @@ int main(int argc, char** argv) {
     ctx.plugins = &plugins;
     ctx.portfolio = &portfolio;
     ctx.planner = planner.get();
+    ctx.sources = &data_sources;
+    if (!demo)
+        history.set_gap_filler([ds = QPointer<sources::SourceManager>(&data_sources)](const Instrument& in, Millis from, Millis to) {
+            if (ds) ds->request_fill(in, from, to);  // gone at shutdown
+        });
+    if (!demo)
+        history.set_free_window([ds = QPointer<sources::SourceManager>(&data_sources)](const Instrument& in, Millis now) -> Millis {
+            return ds ? ds->free_from(in, now) : 0;
+        });
     ctx.demo = demo;
     ctx.data_source = demo ? "Demo (synthetic)" : "EODHD";
     ctx.rebuild_script = [&scripts, &builds](const QString& id) {

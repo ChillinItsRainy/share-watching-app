@@ -76,6 +76,8 @@ public:
         bool pending{false};    // not yet published (else missing)
     };
     QVector<DataGap> data_gaps() const;
+    // The gap block under a point of the chart (right-click), if any.
+    std::optional<DataGap> gap_at(const QPoint& p) const;
     QVector<LayerState>& layers() { return layers_; }
     void layers_changed();
     QVector<Drawing>& drawings() { return drawings_; }

@@ -2,6 +2,10 @@
 #include "ui/panels.hpp"
 
 #include <QCheckBox>
+#include <QIcon>
+#include <QPixmap>
+#include <QPainterPath>
+#include <QPainter>
 #include <QComboBox>
 #include <QDateTime>
 #include <QTimeZone>
@@ -54,6 +58,91 @@ QTableWidgetItem* cell(const QString& s, bool right = false) {
 QString money(double v, int dec = 2) { return std::isfinite(v) ? QLocale::system().toString(v, 'f', dec) : QStringLiteral("—"); }
 }  // namespace
 
+// ================================================================ symbol state icons
+SymbolState symbol_state(AppContext& ctx, const Instrument& in) {
+    if (!in.valid()) return SymbolState::Unknown;
+    if (in.synthetic) return SymbolState::Live;  // the demo feed
+    if (ctx.calendar && !ctx.calendar->is_open(in.exchange, QDateTime::currentMSecsSinceEpoch()).value_or(true))
+        return SymbolState::Closed;
+    if (ctx.hub) {
+        if (const auto f = ctx.hub->last(hub::FeedStatusTopic{in.id})) {
+            if (f->state == "live" || f->state == "demo") return SymbolState::Live;
+            if (f->state == "delayed") return SymbolState::Delayed;
+        }
+        if (const auto q = ctx.hub->last(hub::SnapshotTopic{in.id})) {
+            if (q->source == "ws" || q->source == "demo") return SymbolState::Live;
+            if (q->source == "delayed") return SymbolState::Delayed;
+        }
+    }
+    return SymbolState::Unknown;
+}
+
+QIcon symbol_state_icon(SymbolState st) {
+    static QHash<int, QIcon> cache;
+    if (st == SymbolState::Unknown) return {};
+    if (cache.contains(int(st))) return cache.value(int(st));
+    QPixmap pm(32, 32);
+    pm.setDevicePixelRatio(2.0);  // drawn on a 16 x 16 grid, sharp on high-DPI screens
+    pm.fill(Qt::transparent);
+    QPainter p(&pm);
+    p.setRenderHint(QPainter::Antialiasing, true);
+    if (st == SymbolState::Live) {
+        // Lightning bolt.
+        QPolygonF bolt;
+        bolt << QPointF(9.6, 0.8) << QPointF(3.2, 9.2) << QPointF(7.4, 9.2) << QPointF(6.0, 15.2) << QPointF(12.8, 6.4)
+             << QPointF(8.6, 6.4) << QPointF(10.6, 0.8);
+        p.setPen(QPen(QColor(230, 150, 0), 0.8));
+        p.setBrush(QColor(255, 196, 0));
+        p.drawPolygon(bolt);
+    } else if (st == SymbolState::Delayed) {
+        // Snail: body, head with eye stalks, and a spiral shell.
+        p.setPen(QPen(QColor(85, 139, 47), 0.8));
+        p.setBrush(QColor(156, 204, 101));
+        p.drawRoundedRect(QRectF(0.8, 11.0, 14.4, 3.6), 1.8, 1.8);
+        p.drawEllipse(QPointF(13.6, 10.4), 1.7, 1.7);
+        p.setPen(QPen(QColor(85, 139, 47), 0.9));
+        p.drawLine(QPointF(13.0, 9.2), QPointF(12.2, 5.8));
+        p.drawLine(QPointF(14.4, 9.2), QPointF(15.2, 6.0));
+        p.setBrush(QColor(85, 139, 47));
+        p.drawEllipse(QPointF(12.2, 5.6), 0.7, 0.7);
+        p.drawEllipse(QPointF(15.2, 5.8), 0.7, 0.7);
+        p.setPen(QPen(QColor(109, 76, 65), 0.9));
+        p.setBrush(QColor(188, 140, 110));
+        p.drawEllipse(QPointF(6.8, 8.0), 4.8, 4.8);
+        p.setBrush(Qt::NoBrush);
+        QPainterPath spiral;
+        spiral.moveTo(6.8, 8.0);
+        spiral.arcTo(QRectF(5.6, 6.8, 2.4, 2.4), 0, 270);
+        spiral.arcTo(QRectF(4.0, 5.2, 5.6, 5.6), 270, 300);
+        p.drawPath(spiral);
+    } else {
+        // Closed eye: a lowered lid with lashes.
+        p.setPen(QPen(QColor(144, 164, 174), 1.6, Qt::SolidLine, Qt::RoundCap));
+        p.setBrush(Qt::NoBrush);
+        QPainterPath lid;
+        lid.moveTo(1.5, 6.5);
+        lid.quadTo(8.0, 13.0, 14.5, 6.5);
+        p.drawPath(lid);
+        p.setPen(QPen(QColor(144, 164, 174), 1.3, Qt::SolidLine, Qt::RoundCap));
+        p.drawLine(QPointF(4.0, 9.0), QPointF(2.8, 11.6));
+        p.drawLine(QPointF(8.0, 9.8), QPointF(8.0, 12.8));
+        p.drawLine(QPointF(12.0, 9.0), QPointF(13.2, 11.6));
+    }
+    p.end();
+    QIcon icon(pm);
+    cache.insert(int(st), icon);
+    return icon;
+}
+
+QString symbol_state_tip(SymbolState st) {
+    switch (st) {
+        case SymbolState::Live: return "Live: real-time stream";
+        case SymbolState::Delayed: return "Delayed: EODHD Live (Delayed) quotes, polled (15-20 min behind for shares)";
+        case SymbolState::Closed: return "Closed: the market is not trading now";
+        default: return {};
+    }
+}
+
 // What "Live" means on this plan: streaming, delayed polling, or nothing (then locked out).
 void apply_plan_to_live_button(QToolButton* live, const hub::PlanFeatures& f) {
     if (f.lacks(&hub::PlanFeatures::delayed_quotes)) {
@@ -74,6 +163,13 @@ void apply_plan_to_live_button(QToolButton* live, const hub::PlanFeatures& f) {
 
 // ================================================================ watchlist
 WatchlistPanel::WatchlistPanel(AppContext& ctx, QWidget* parent) : QWidget(parent), ctx_(ctx) {
+    // Status icons follow markets opening and closing.
+    auto* clock = new QTimer(this);
+    clock->setInterval(30000);
+    connect(clock, &QTimer::timeout, this, [this] {
+        for (int r = 0; r < int(rows_.size()); ++r) update_row(r);
+    });
+    clock->start();
     auto* v = new QVBoxLayout(this);
     v->setContentsMargins(2, 2, 2, 2);
     auto* bar = new QHBoxLayout();
@@ -169,6 +265,10 @@ void WatchlistPanel::reload() {
     } else {
         list_id_ = lists.front().id;
     }
+    for (const auto& old : rows_) {
+        ctx_.quotes->unwatch(old->in.id);
+        ctx_.fx->release(old->in.currency);
+    }
     rows_.clear();
     for (const auto& it : ctx_.user->watch_items(list_id_)) {
         auto row = std::make_unique<Row>();
@@ -231,9 +331,12 @@ void WatchlistPanel::update_row(int r) {
     const double pct = open != 0 ? 100.0 * chg / open : kNaN;
     const int dec = row.item.decimals >= 0 ? row.item.decimals : decimals_;
     QString status;
-    if (muted_.contains(row.in.symbol())) status = "Live off";
-    else if (!row.has_snap) status = "…";
+    // The market state comes first: a stream can send quotes while nothing trades (forex at weekends).
+    const bool closed = !row.in.synthetic && ctx_.calendar &&
+                        !ctx_.calendar->is_open(row.in.exchange, QDateTime::currentMSecsSinceEpoch()).value_or(true);
+    if (!row.has_snap) status = "…";
     else if (s.source == "demo") status = "Demo";
+    else if (closed) status = "Closed";
     else if (s.live) status = "Live";
     else if (s.source == "delayed") status = QString("Delayed %1 min").arg(s.delay_minutes);
     else status = s.stale ? "Stale" : "Closed";
@@ -271,6 +374,15 @@ void WatchlistPanel::update_row(int r) {
         } else {
             it->setText(text);
         }
+        if (col == "Symbol") {
+            const SymbolState st = status == "Live" ? SymbolState::Live
+                                   : status.startsWith("Delayed") ? SymbolState::Delayed
+                                   : status == "Closed" ? SymbolState::Closed
+                                   : status == "Demo" ? SymbolState::Live
+                                                      : SymbolState::Unknown;
+            it->setIcon(symbol_state_icon(st));
+            it->setToolTip(symbol_state_tip(st));
+        }
         if (col == "Chg" || col == "Chg %") it->setForeground(std::isfinite(chg) ? (chg >= 0 ? up_ : down_) : palette().text().color());
         if (col == "Status" && (status.startsWith("Delayed") || status == "Stale")) it->setForeground(QColor(255, 152, 0));
         if (col == "Last") {
@@ -296,6 +408,10 @@ void WatchlistPanel::add_symbol(const Instrument& in) {
     it.symbol = in.symbol();
     it.instrument = in.id;
     it.id = ctx_.user->add_watch_item(it);
+    if (it.id <= 0) {
+        QMessageBox::warning(this, "Watchlist", "Could not add " + in.symbol() + " to the watchlist (see the log for the database error).");
+        return;
+    }
     auto row = std::make_unique<Row>();
     row->item = it;
     row->in = in;
@@ -364,6 +480,7 @@ void WatchlistPanel::context_menu(const QPoint& p) {
     } else if (chosen == remove) {
         ctx_.user->remove_watch_item(row.item.id);
         ctx_.quotes->unwatch(row.in.id);
+        ctx_.fx->release(row.in.currency);  // the row's FX rate is no longer needed
         rows_.erase(rows_.begin() + r);
         table_->removeRow(r);
     }
@@ -533,6 +650,10 @@ PortfolioPanel::PortfolioPanel(AppContext& ctx, QWidget* parent) : QWidget(paren
                 if (auto in = ctx_.master->resolve(sym)) Q_EMIT open_symbol(*in, false);
     });
     connect(ctx_.portfolio, &portfolio::PortfolioService::changed, this, &PortfolioPanel::refresh);
+    auto* clock = new QTimer(this);  // status icons follow markets opening and closing
+    clock->setInterval(30000);
+    connect(clock, &QTimer::timeout, this, &PortfolioPanel::refresh);
+    clock->start();
     refresh();
     QTimer::singleShot(3000, this, &PortfolioPanel::check_splits);
 }
@@ -575,7 +696,17 @@ void PortfolioPanel::refresh() {
         positions_->setItem(r, 9, cell(money(p.realised_base), true));
         positions_->setItem(r, 10, cell(money(p.day_change_base), true));
         positions_->setItem(r, 11, cell(std::isfinite(p.weight) ? QString::number(p.weight, 'f', 1) : QStringLiteral("—"), true));
-        positions_->item(r, 0)->setToolTip(p.status);
+        {
+            // The state icon: closed markets first, then the position's price source.
+            const auto in = ctx_.master->by_id(p.instrument);
+            SymbolState st = in ? symbol_state(ctx_, *in) : SymbolState::Unknown;
+            if (st != SymbolState::Closed) {
+                if (p.status == "live" || p.status == "demo live") st = SymbolState::Live;
+                else if (p.status.startsWith("delayed")) st = SymbolState::Delayed;
+            }
+            positions_->item(r, 0)->setIcon(symbol_state_icon(st));
+            positions_->item(r, 0)->setToolTip(p.status + (st == SymbolState::Unknown ? QString() : " - " + symbol_state_tip(st)));
+        }
     }
     positions_->resizeColumnsToContents();
     const QString f = filter_->text().trimmed();
@@ -654,14 +785,14 @@ void PortfolioPanel::export_csv() {
     QFile f(path);
     if (!f.open(QIODevice::WriteOnly | QIODevice::Truncate)) return;
     QTextStream ts(&f);
-    ts << "date,type,subtype,symbol,description,ticker,isin,security_id,security_id_type,currency,exchange,units,price,total,fee,fee_currency,fx_rate,amount,split_ratio,notes\n";
+    ts << "date,type,subtype,symbol,description,ticker,isin,security_id,security_id_type,currency,exchange,units,price,total,fee,fee_currency,fx_rate,amount,split_ratio,notes,transaction_currency\n";
     auto q = [](const QString& s) { return "\"" + QString(s).replace("\"", "\"\"") + "\""; };
     for (const auto& t : ctx_.portfolio->transactions()) {
         ts << QDateTime::fromMSecsSinceEpoch(t.date, QTimeZone::UTC).toString(Qt::ISODate) << "," << t.type << "," << t.subtype << ","
            << q(t.symbol) << "," << q(t.description) << "," << q(t.ticker) << "," << t.isin << "," << q(t.security_id) << ","
            << t.security_id_type << "," << t.currency << "," << t.exchange << "," << t.units << "," << t.price << "," << t.total << ","
            << t.fee << "," << t.fee_currency << "," << (std::isfinite(t.fx_rate) ? QString::number(t.fx_rate, 'g', 12) : QString()) << ","
-           << t.amount << "," << (std::isfinite(t.split_ratio) ? QString::number(t.split_ratio) : QString()) << "," << q(t.notes) << "\n";
+           << t.amount << "," << (std::isfinite(t.split_ratio) ? QString::number(t.split_ratio) : QString()) << "," << q(t.notes) << "," << t.txn_currency << "\n";
     }
 }
 
@@ -726,6 +857,7 @@ void PortfolioPanel::import_csv() {
         const double sr = get("split_ratio").toDouble(&srok);
         t.split_ratio = srok ? sr : kNaN;
         t.notes = get("notes");
+        t.txn_currency = get("transaction_currency");
         if (!t.symbol.isEmpty())
             if (auto in = ctx_.master->resolve(t.symbol)) t.instrument = in->id;
         const QString err = ctx_.portfolio->add(t);
@@ -742,6 +874,10 @@ void PortfolioPanel::import_csv() {
 // ================================================================ trigger events
 // ================================================================ live symbols
 LiveSymbolsPanel::LiveSymbolsPanel(AppContext& ctx, QWidget* parent) : QWidget(parent), ctx_(ctx) {
+    auto* clock = new QTimer(this);  // status icons follow markets opening and closing
+    clock->setInterval(30000);
+    connect(clock, &QTimer::timeout, this, &LiveSymbolsPanel::refresh_feeds);
+    clock->start();
     auto* v = new QVBoxLayout(this);
     v->setContentsMargins(2, 2, 2, 2);
     summary_ = new QLabel(this);
@@ -751,8 +887,8 @@ LiveSymbolsPanel::LiveSymbolsPanel(AppContext& ctx, QWidget* parent) : QWidget(p
     tree_->setColumnCount(4);
     tree_->setHeaderLabels({"Symbol", "Live", "Feed", "Used by"});
     tree_->setRootIsDecorated(false);
-    tree_->setToolTip("Every symbol something wants live. Switch one off to free its stream slot: it is then "
-                      "not streamed or polled anywhere, and its windows keep their last prices.");
+    tree_->setToolTip("Every symbol something wants live. Switch one to Delayed to free its stream slot: it is then "
+                      "updated everywhere from EODHD's Live (Delayed) quotes, polled once a minute.");
     v->addWidget(tree_);
     if (!ctx_.hub) return;
     muted_sub_ = ctx_.hub->subscribe(hub::LiveMutedTopic{}, this, [this](const QStringList& names) {
@@ -773,8 +909,7 @@ void LiveSymbolsPanel::set_muted(const QString& name, bool muted) {
 }
 
 QString LiveSymbolsPanel::feed_text(const hub::LiveSymbol& s) const {
-    if (s.muted || muted_.contains(s.name)) return "Off";
-    if (s.instrument == 0) return "Currency rate";
+    if (s.instrument == 0) return (s.muted || muted_.contains(s.name)) ? "Delayed (chosen)" : "Currency rate";
     const auto it = feeds_.find(s.instrument);
     if (it == feeds_.end()) return "Starting…";
     const QString& st = it->state;
@@ -782,7 +917,7 @@ QString LiveSymbolsPanel::feed_text(const hub::LiveSymbol& s) const {
     if (st == "delayed") return it->delay_minutes > 0 ? QString("Delayed quotes (%1 min), polled").arg(it->delay_minutes) : QString("Delayed quotes, polled");
     if (st == "demo") return "Demo feed";
     if (st == "connecting") return "Connecting…";
-    if (st == "off") return "Starting…";  // switched back on, waiting for the feed
+    if (st == "delayed" && (s.muted || muted_.contains(s.name))) return "Delayed (chosen), polled every minute";
     return st.isEmpty() ? QString("…") : st;
 }
 
@@ -813,10 +948,10 @@ void LiveSymbolsPanel::rebuild(const QVector<hub::LiveSymbol>& rows) {
         it->setData(0, Qt::UserRole, r.name);
         it->setToolTip(3, r.users.join("\n"));
         tree_->addTopLevelItem(it);
-        auto* b = tool(off ? "Off" : "On", QString(), tree_, true);
+        auto* b = tool(off ? "Delayed" : "Live", QString(), tree_, true);
         b->setChecked(!off);
-        b->setToolTip(off ? "Switched off: " + r.name + " is not streamed or polled. Click to switch live updates back on."
-                          : "Switch live updates for " + r.name + " off everywhere (frees its stream slot)");
+        b->setToolTip(off ? r.name + " uses EODHD's Live (Delayed) quotes everywhere. Click for the real-time stream again."
+                          : "Switch " + r.name + " to Delayed everywhere: frees its stream slot and polls delayed quotes instead");
         const QString name = r.name;
         connect(b, &QToolButton::toggled, this, [this, name](bool on) { set_muted(name, !on); });
         tree_->setItemWidget(it, 1, b);
@@ -826,7 +961,7 @@ void LiveSymbolsPanel::rebuild(const QVector<hub::LiveSymbol>& rows) {
 }
 
 void LiveSymbolsPanel::refresh_feeds() {
-    int streamed = 0, polled = 0, off = 0;
+    int streamed = 0, polled = 0, chosen = 0;
     for (int i = 0; i < tree_->topLevelItemCount(); ++i) {
         auto* it = tree_->topLevelItem(i);
         const QString name = it->data(0, Qt::UserRole).toString();
@@ -834,18 +969,32 @@ void LiveSymbolsPanel::refresh_feeds() {
             if (r.name == name) {
                 const QString f = feed_text(r);
                 it->setText(2, f);
-                if (f == "Off") ++off;
-                else if (f == "Real-time stream") ++streamed;
+                SymbolState st = SymbolState::Unknown;
+                if (r.instrument)
+                    if (const auto in = ctx_.master ? ctx_.master->by_id(r.instrument) : std::nullopt) st = symbol_state(ctx_, *in);
+                if (st != SymbolState::Closed) {
+                    if (f == "Real-time stream") st = SymbolState::Live;
+                    else if (f.startsWith("Delayed")) st = SymbolState::Delayed;
+                }
+                it->setIcon(0, symbol_state_icon(st));
+                it->setToolTip(0, symbol_state_tip(st));
+                if (f == "Real-time stream") ++streamed;
+                else if (f.startsWith("Delayed (chosen)")) ++chosen;
                 else if (f.startsWith("Delayed")) ++polled;
                 break;
             }
     }
     const int slots = ctx_.user ? ctx_.user->setting("ws_slots", 50).toInt() : 50;
     summary_->setText(rows_.isEmpty() ? QString("Nothing is live. Charts, the watchlist and the portfolio ask for live prices; they are listed here.")
-                                      : QString("Streaming %1 of %2 slots · %3 polled · %4 switched off").arg(streamed).arg(slots).arg(polled).arg(off));
+                                      : QString("Streaming %1 of %2 slots · %3 delayed (no slot free) · %4 delayed by choice")
+                                            .arg(streamed).arg(slots).arg(polled).arg(chosen));
 }
 
-TriggerEventsPanel::TriggerEventsPanel(QWidget* parent) : QWidget(parent) {
+TriggerEventsPanel::TriggerEventsPanel(AppContext* ctx, QWidget* parent) : QWidget(parent), ctx_(ctx) {
+    auto* clock = new QTimer(this);  // status icons follow markets opening and closing
+    clock->setInterval(30000);
+    connect(clock, &QTimer::timeout, this, &TriggerEventsPanel::refresh_states);
+    clock->start();
     auto* v = new QVBoxLayout(this);
     v->setContentsMargins(2, 2, 2, 2);
     tree_ = new QTreeWidget(this);
@@ -858,8 +1007,29 @@ TriggerEventsPanel::TriggerEventsPanel(QWidget* parent) : QWidget(parent) {
     });
 }
 
+void TriggerEventsPanel::refresh_states() {
+    if (!ctx_ || !ctx_->master) return;
+    for (int i = 0; i < tree_->topLevelItemCount(); ++i) {
+        auto* it = tree_->topLevelItem(i);
+        const qint64 id = it->data(1, Qt::UserRole + 1).toLongLong();
+        if (id <= 0) continue;
+        if (const auto in = ctx_->master->by_id(id)) {
+            const SymbolState st = symbol_state(*ctx_, *in);
+            it->setIcon(1, symbol_state_icon(st));
+            it->setToolTip(1, symbol_state_tip(st));
+        }
+    }
+}
+
 void TriggerEventsPanel::add(const TriggerEvent& e) {
     auto* it = new QTreeWidgetItem({QDateTime::fromMSecsSinceEpoch(e.time).toString("yyyy-MM-dd HH:mm"), e.symbol, e.window_title, e.layer, e.message});
+    if (ctx_ && ctx_->master)
+        if (const auto in = ctx_->master->resolve(e.symbol)) {
+            it->setData(1, Qt::UserRole + 1, QVariant::fromValue<qint64>(in->id));
+            const SymbolState st = symbol_state(*ctx_, *in);
+            it->setIcon(1, symbol_state_icon(st));
+            it->setToolTip(1, symbol_state_tip(st));
+        }
     it->setData(0, Qt::UserRole, e.window_id);
     it->setData(1, Qt::UserRole, e.time);
     tree_->insertTopLevelItem(0, it);

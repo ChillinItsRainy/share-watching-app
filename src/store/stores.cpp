@@ -72,6 +72,10 @@ CREATE TABLE script (id TEXT PRIMARY KEY, dir TEXT, created_at INTEGER);
     R"SQL(
 DROP TABLE drawing;
 CREATE TABLE layout_template (symbol TEXT PRIMARY KEY, data TEXT, saved_at INTEGER);
+)SQL",
+    // v3: the currency a trade's price and fees are in.
+    R"SQL(
+ALTER TABLE txn ADD COLUMN txn_currency TEXT;
 )SQL"};
 
 Millis now_ms() { return QDateTime::currentMSecsSinceEpoch(); }
@@ -337,7 +341,7 @@ QVector<BarRec> MarketStore::read_bars(InstrumentId id, SourceInterval iv, Milli
         b.c = s.f64(4);
         b.v = s.f64(5);
         b.adj_c = s.f64(6);
-        b.status = static_cast<quint8>(s.i64(7));
+        b.status = static_cast<quint16>(s.i64(7));
         out.push_back(b);
     }
     if (newest_first) std::reverse(out.begin(), out.end());
@@ -354,6 +358,23 @@ std::optional<BarRec> MarketStore::first_bar(InstrumentId id, SourceInterval iv)
     auto v = read_bars(id, iv, std::numeric_limits<Millis>::min(), std::numeric_limits<Millis>::max(), 1, false);
     if (v.isEmpty()) return std::nullopt;
     return v.front();
+}
+
+std::optional<QPair<Millis, Millis>> MarketStore::alt_bar_span(InstrumentId id, SourceInterval iv, Millis from, Millis to) {
+    std::lock_guard lock(m_);
+    auto s = db_->prepare("SELECT min(t), max(t), count(*) FROM bar WHERE instrument_id = ?1 AND interval = ?2 AND t >= ?3 AND t < ?4 "
+                          "AND (status & ?5) != 0");
+    s.bind(1, id).bind(2, source_name(iv)).bind(3, from).bind(4, to).bind(5, qint64(kBarAltSource));
+    if (!s.step() || s.i64(2) == 0) return std::nullopt;
+    return qMakePair(Millis(s.i64(0)), Millis(s.i64(1)));
+}
+
+int MarketStore::delete_alt_bars(InstrumentId id, SourceInterval iv, Millis from, Millis to) {
+    std::lock_guard lock(m_);
+    auto s = db_->prepare("DELETE FROM bar WHERE instrument_id = ?1 AND interval = ?2 AND t >= ?3 AND t < ?4 AND (status & ?5) != 0");
+    s.bind(1, id).bind(2, source_name(iv)).bind(3, from).bind(4, to).bind(5, qint64(kBarAltSource));
+    if (!s.run()) return 0;
+    return db_->changes();
 }
 
 qint64 MarketStore::bar_count(InstrumentId id, SourceInterval iv) {
@@ -516,6 +537,8 @@ void MarketStore::prune(SourceInterval iv, Millis older_than) {
     s.bind(1, source_name(iv)).bind(2, older_than).run();
     auto c = db_->prepare("DELETE FROM coverage WHERE interval = ?1 AND to_t <= ?2");
     c.bind(1, source_name(iv)).bind(2, older_than).run();
+    auto q = db_->prepare("DELETE FROM no_trade WHERE interval = ?1 AND t < ?2");
+    q.bind(1, source_name(iv)).bind(2, older_than).run();
     auto c2 = db_->prepare("UPDATE coverage SET from_t = ?2 WHERE interval = ?1 AND from_t < ?2");
     c2.bind(1, source_name(iv)).bind(2, older_than).run();
     tx.commit();
@@ -571,7 +594,7 @@ QVector<Watchlist> UserStore::watchlists() {
 qint64 UserStore::add_watchlist(const QString& name) {
     std::lock_guard lock(m_);
     auto s = db_->prepare("INSERT INTO watchlist (name, position) VALUES (?1, (SELECT COALESCE(MAX(position), 0) + 1 FROM watchlist))");
-    s.bind(1, name).run();
+    if (!s.bind(1, name).run()) return 0;  // not saved: the caller says so
     return db_->last_insert_id();
 }
 
@@ -592,7 +615,7 @@ qint64 UserStore::add_watch_item(const WatchItem& i) {
     auto s = db_->prepare("INSERT INTO watch_item (list_id, instrument_id, symbol, display_name, decimals, position, config) "
                           "VALUES (?1, ?2, ?3, ?4, ?5, (SELECT COALESCE(MAX(position), 0) + 1 FROM watch_item WHERE list_id = ?1), ?6)");
     s.bind(1, i.list_id).bind(2, i.instrument).bind(3, i.symbol).bind(4, i.display_name).bind(5, qint64(i.decimals)).bind(6, json_text(i.config));
-    s.run();
+    if (!s.run()) return 0;  // not saved: the caller says so
     return db_->last_insert_id();
 }
 
@@ -633,7 +656,7 @@ qint64 UserStore::save_portfolio(const PortfolioRow& p) {
     if (p.id == 0) {
         auto s = db_->prepare("INSERT INTO portfolio (name, base_currency, method, include_fees, show_closed, allow_short) VALUES (?1, ?2, ?3, ?4, ?5, ?6)");
         s.bind(1, p.name).bind(2, p.base_currency).bind(3, p.method).bind(4, qint64(p.include_fees)).bind(5, qint64(p.show_closed)).bind(6, qint64(p.allow_short));
-        s.run();
+        if (!s.run()) return 0;
         return db_->last_insert_id();
     }
     auto s = db_->prepare("UPDATE portfolio SET name = ?2, base_currency = ?3, method = ?4, include_fees = ?5, show_closed = ?6, allow_short = ?7 WHERE id = ?1");
@@ -647,7 +670,7 @@ QVector<TxnRow> UserStore::transactions(qint64 portfolio_id) {
     QVector<TxnRow> out;
     auto s = db_->prepare("SELECT id, portfolio_id, type, subtype, instrument_id, symbol, description, ticker, isin, security_id, "
                           "security_id_type, currency, exchange, date, units, price, total, fee, fee_currency, fx_rate, amount, "
-                          "split_ratio, notes FROM txn WHERE portfolio_id = ?1 ORDER BY date, id");
+                          "split_ratio, notes, txn_currency FROM txn WHERE portfolio_id = ?1 ORDER BY date, id");
     s.bind(1, portfolio_id);
     while (s.step()) {
         TxnRow t;
@@ -674,6 +697,7 @@ QVector<TxnRow> UserStore::transactions(qint64 portfolio_id) {
         t.amount = s.f64(20);
         t.split_ratio = s.f64(21);
         t.notes = s.text(22);
+        t.txn_currency = s.text(23);
         for (double* d : {&t.units, &t.price, &t.total, &t.fee, &t.amount})
             if (!std::isfinite(*d)) *d = 0;
         out.push_back(t);
@@ -684,19 +708,19 @@ QVector<TxnRow> UserStore::transactions(qint64 portfolio_id) {
 qint64 UserStore::save_transaction(const TxnRow& t) {
     std::lock_guard lock(m_);
     const QString cols = "portfolio_id, type, subtype, instrument_id, symbol, description, ticker, isin, security_id, security_id_type, "
-                         "currency, exchange, date, units, price, total, fee, fee_currency, fx_rate, amount, split_ratio, notes";
+                         "currency, exchange, date, units, price, total, fee, fee_currency, fx_rate, amount, split_ratio, notes, txn_currency";
     Stmt s = t.id == 0
-                 ? db_->prepare("INSERT INTO txn (" + cols + ") VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22)")
+                 ? db_->prepare("INSERT INTO txn (" + cols + ") VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?24)")
                  : db_->prepare("UPDATE txn SET portfolio_id = ?1, type = ?2, subtype = ?3, instrument_id = ?4, symbol = ?5, description = ?6, "
                                 "ticker = ?7, isin = ?8, security_id = ?9, security_id_type = ?10, currency = ?11, exchange = ?12, date = ?13, "
                                 "units = ?14, price = ?15, total = ?16, fee = ?17, fee_currency = ?18, fx_rate = ?19, amount = ?20, "
-                                "split_ratio = ?21, notes = ?22 WHERE id = ?23");
+                                "split_ratio = ?21, notes = ?22, txn_currency = ?24 WHERE id = ?23");
     s.bind(1, t.portfolio_id).bind(2, t.type).bind(3, t.subtype).bind(4, t.instrument).bind(5, t.symbol).bind(6, t.description);
     s.bind(7, t.ticker).bind(8, t.isin).bind(9, t.security_id).bind(10, t.security_id_type).bind(11, t.currency).bind(12, t.exchange);
     s.bind(13, t.date).bind(14, t.units).bind(15, t.price).bind(16, t.total).bind(17, t.fee).bind(18, t.fee_currency);
-    s.bind(19, t.fx_rate).bind(20, t.amount).bind(21, t.split_ratio).bind(22, t.notes);
+    s.bind(19, t.fx_rate).bind(20, t.amount).bind(21, t.split_ratio).bind(22, t.notes).bind(24, t.txn_currency);
     if (t.id != 0) s.bind(23, t.id);
-    s.run();
+    if (!s.run()) return 0;  // not saved (e.g. no such portfolio): the caller says so
     return t.id == 0 ? db_->last_insert_id() : t.id;
 }
 

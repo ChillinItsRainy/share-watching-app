@@ -25,6 +25,16 @@ class QTabWidget;
 
 namespace swa::ui {
 
+// A symbol's state now, shown as an icon at the start of every symbol in the Watchlist, Portfolio,
+// Live symbols and Trigger events panels: a lightning bolt (Live: streamed), a snail (Delayed:
+// polled, 15-20 min behind for shares) or a closed eye (Closed: its market is not trading).
+enum class SymbolState { Unknown, Live, Delayed, Closed };
+// Closed whenever the market is closed (whatever the feed); else Live when it streams (or the demo
+// feed), Delayed when it is polled; Unknown when nothing feeds it.
+SymbolState symbol_state(AppContext& ctx, const Instrument& in);
+QIcon symbol_state_icon(SymbolState s);  // vector-drawn, so the same on every system
+QString symbol_state_tip(SymbolState s);
+
 class WatchlistPanel : public QWidget {
     Q_OBJECT
 public:
@@ -142,13 +152,15 @@ private:
 class TriggerEventsPanel : public QWidget {
     Q_OBJECT
 public:
-    explicit TriggerEventsPanel(QWidget* parent = nullptr);
+    explicit TriggerEventsPanel(AppContext* ctx = nullptr, QWidget* parent = nullptr);
     void add(const TriggerEvent& e);
 
 Q_SIGNALS:
     void activate(QString window_id, qint64 time);
 
 private:
+    void refresh_states();
+    AppContext* ctx_;
     QTreeWidget* tree_;
 };
 
